@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#5B3DF5">
+  <meta name="description" content="Snap receipts, extract with Gemini Vision, save to Google Sheets.">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https://script.google.com https://script.googleusercontent.com; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; base-uri 'self'; form-action 'self'; object-src 'none'">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="ReceiptSnap">
+  <meta name="mobile-web-app-capable" content="yes">
+  <title>ReceiptSnap</title>
+  <link rel="manifest" href="manifest.json">
+  <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="./styles.css">
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <div id="app" class="app">
+    <main id="main" class="main" tabindex="-1">
+
+      <!-- ============================= HOME ============================= -->
+      <section id="screen-home" class="screen" data-screen="home" aria-labelledby="homeGreeting" hidden>
+        <header class="screen-head">
+          <div class="screen-head-row">
+            <div>
+              <p class="eyebrow" id="homeDateLine">Home</p>
+              <h1 id="homeGreeting">Hello</h1>
+              <p class="screen-sub" id="homeMonth">This month</p>
+            </div>
+            <button id="homeStatusBtn" class="status-dot-btn" type="button" aria-label="View sync status">
+              <span id="homeStatusDot" class="status-dot" aria-hidden="true"></span>
+              <span id="homeStatusText" class="caption">Online</span>
+            </button>
+          </div>
+        </header>
+
+        <div id="offlineBannerHome" class="banner banner-offline" role="status" hidden></div>
+
+        <section id="heroCard" class="hero-card" aria-label="Remaining runway"></section>
+
+        <section id="budgetCard" class="card budget-card" aria-label="Monthly budget progress"></section>
+
+        <button id="homeScanBtn" class="btn btn-primary btn-scan" type="button">
+          <span id="homeScanIcon" class="btn-icon" aria-hidden="true"></span>
+          <span>Scan a receipt</span>
+        </button>
+
+        <section class="card" aria-labelledby="donutTitle">
+          <div class="card-head">
+            <h2 id="donutTitle">Spending overview</h2>
+            <span class="caption" id="donutMonth"></span>
+          </div>
+          <div id="donutWrap" class="donut-wrap"></div>
+          <div id="donutLegend" class="donut-legend"></div>
+        </section>
+
+        <section class="card" aria-labelledby="latestTitle">
+          <div class="card-head">
+            <h2 id="latestTitle">Latest receipts</h2>
+          </div>
+          <div id="latestList" class="receipt-list"></div>
+        </section>
+      </section>
+
+      <!-- ============================= SNAP / QUEUE ============================= -->
+      <section id="screen-snap" class="screen" data-screen="snap" aria-labelledby="snapTitle" hidden>
+        <header class="screen-head">
+          <p class="eyebrow">Capture</p>
+          <h1 id="snapTitle">Snap &amp; Queue</h1>
+          <p class="screen-sub">Point at the whole receipt, keep it flat and well lit.</p>
+        </header>
+
+        <div id="offlineBannerSnap" class="banner banner-offline" role="status" hidden></div>
+
+        <div class="capture-grid">
+          <button id="snapCameraBtn" class="capture-target" type="button">
+            <span class="capture-icon" id="snapCameraIcon" aria-hidden="true"></span>
+            <span class="capture-title">Camera</span>
+            <small class="capture-sub">Take a photo of the receipt</small>
+          </button>
+          <button id="snapGalleryBtn" class="capture-target" type="button">
+            <span class="capture-icon" id="snapGalleryIcon" aria-hidden="true"></span>
+            <span class="capture-title">Gallery</span>
+            <small class="capture-sub">Pick a photo or screenshot</small>
+          </button>
+        </div>
+
+        <button id="snapManualBtn" class="btn btn-secondary btn-block" type="button">
+          <span id="snapManualIcon" class="btn-icon" aria-hidden="true"></span>
+          <span>Manual entry</span>
+        </button>
+
+        <div class="section-head">
+          <h2>Queue</h2>
+          <span id="queueSummary" class="caption"></span>
+        </div>
+        <div id="queueFilters" class="pill-row" role="group" aria-label="Filter queue"></div>
+        <div id="queueList" class="queue-list"></div>
+      </section>
+
+      <!-- ============================= ANALYTICS ============================= -->
+      <section id="screen-analytics" class="screen" data-screen="analytics" aria-labelledby="analyticsTitle" hidden>
+        <header class="screen-head">
+          <p class="eyebrow">Insights</p>
+          <h1 id="analyticsTitle">Analytics</h1>
+          <p class="screen-sub" id="analyticsSubtitle">This month</p>
+        </header>
+
+        <div class="segmented" role="group" aria-label="Chart range">
+          <button type="button" class="segmented-btn" data-range="monthly" aria-pressed="true">Monthly</button>
+          <button type="button" class="segmented-btn" data-range="weekly" aria-pressed="false">Weekly</button>
+        </div>
+
+        <div id="analyticsPills" class="pill-row" role="group" aria-label="Filter by category"></div>
+
+        <section class="card" aria-labelledby="barTitle">
+          <div class="card-head">
+            <h2 id="barTitle">Spending trend</h2>
+            <span class="caption" id="barContext"></span>
+          </div>
+          <div id="barChart" class="bar-chart"></div>
+          <p id="barSummary" class="sr-only" aria-live="polite"></p>
+        </section>
+
+        <div class="section-head">
+          <h2>Leaks</h2>
+        </div>
+        <div id="leaksList" class="stack"></div>
+
+        <div class="section-head">
+          <h2>Price history</h2>
+        </div>
+        <div id="priceHistory"></div>
+      </section>
+
+      <!-- ============================= VAULT & SYNC ============================= -->
+      <section id="screen-vault" class="screen" data-screen="vault" aria-labelledby="vaultTitle" hidden>
+        <header class="screen-head">
+          <p class="eyebrow">Sync &amp; data</p>
+          <h1 id="vaultTitle">Vault &amp; Sync</h1>
+          <p class="screen-sub">Connect your Sheet, check sync, and export your receipts.</p>
+        </header>
+
+        <section id="statusCard" class="card status-card" aria-labelledby="statusTitle" aria-live="polite"></section>
+
+        <section class="card" aria-labelledby="configTitle">
+          <h2 id="configTitle">Backend configuration</h2>
+          <form id="configForm" novalidate autocomplete="off">
+            <div class="field">
+              <label for="backendUrlInput">Apps Script Web App URL</label>
+              <input id="backendUrlInput" name="backendUrl" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false"
+                     placeholder="https://script.google.com/macros/s/…/exec"
+                     aria-describedby="backendUrlHelp backendUrlError">
+              <p class="field-help" id="backendUrlHelp">Ends in <code>/exec</code>. Deploy the Apps Script as a Web App first.</p>
+              <p class="field-error" id="backendUrlError" role="alert" hidden></p>
+            </div>
+
+            <div class="field">
+              <label for="appTokenInput">App token (APP_TOKEN)</label>
+              <div class="token-field">
+                <input id="appTokenInput" name="appToken" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"
+                       aria-describedby="appTokenHelp appTokenError">
+                <button id="toggleTokenBtn" class="icon-btn token-toggle" type="button" aria-label="Show token" aria-pressed="false">
+                  <span id="toggleTokenIcon" aria-hidden="true"></span>
+                </button>
+              </div>
+              <p class="field-help" id="appTokenHelp">The token is stored only on this device. It is a first-pass filter — never put your Gemini key here.</p>
+              <p class="field-error" id="appTokenError" role="alert" hidden></p>
+            </div>
+
+            <div class="form-actions">
+              <button id="saveConfigBtn" class="btn btn-primary" type="submit">Save</button>
+              <button id="testConnectionBtn" class="btn btn-secondary" type="button">
+                <span id="testConnectionIcon" class="btn-icon" aria-hidden="true"></span>
+                <span id="testConnectionLabel">Test connection</span>
+              </button>
+            </div>
+            <p id="configNote" class="form-note" aria-live="polite"></p>
+          </form>
+
+          <details class="advanced">
+            <summary>Advanced</summary>
+            <form id="prefsForm" novalidate>
+              <div class="field">
+                <label for="budgetInput">Monthly budget</label>
+                <input id="budgetInput" name="monthlyBudget" type="text" inputmode="decimal" autocomplete="off" placeholder="e.g. 30000"
+                       aria-describedby="budgetInputError">
+                <p class="field-error" id="budgetInputError" role="alert" hidden></p>
+              </div>
+              <div class="field">
+                <label for="currencyInput">Base currency</label>
+                <input id="currencyInput" name="baseCurrency" type="text" list="currencyList" maxlength="8" autocomplete="off" autocapitalize="characters" placeholder="BDT">
+                <p class="field-help">Budget and analytics totals use this currency only. Receipts in other currencies stay in your lists.</p>
+              </div>
+              <div class="toggle-row">
+                <input type="checkbox" id="maskUploadToggle">
+                <label for="maskUploadToggle">Hide sensitive areas before upload
+                  <span class="toggle-help">After choosing a photo, draw black boxes over phone numbers or addresses before it is queued and sent for extraction.</span>
+                </label>
+              </div>
+              <button class="btn btn-secondary" type="submit">Save preferences</button>
+              <p id="prefsNote" class="form-note" aria-live="polite"></p>
+            </form>
+          </details>
+
+          <p class="privacy-note">Receipt images are sent to Google's Gemini API through your own Apps Script deployment for extraction. They are not stored in your Sheet.</p>
+        </section>
+
+        <section class="card" aria-labelledby="exportsTitle">
+          <h2 id="exportsTitle">Exports</h2>
+
+          <div class="export-block">
+            <h3>Warranty Vault</h3>
+            <p class="muted">Receipts that mention a warranty period. Full reminders arrive in v2.</p>
+            <button id="warrantyVaultBtn" type="button" class="btn btn-secondary">Open Warranty Vault</button>
+          </div>
+
+          <div class="divider" role="presentation"></div>
+
+          <div class="export-block">
+            <h3>Audit Packet</h3>
+            <p class="muted">Download cached receipts and totals for a month as JSON or CSV. Exports run on this device.</p>
+            <div class="field">
+              <label for="exportMonth">Month</label>
+              <input id="exportMonth" type="month">
+            </div>
+            <div class="form-actions">
+              <button id="exportJsonBtn" type="button" class="btn btn-secondary">
+                <span class="btn-icon" id="exportJsonIcon" aria-hidden="true"></span>
+                <span>Export JSON</span>
+              </button>
+              <button id="exportCsvBtn" type="button" class="btn btn-secondary">
+                <span class="btn-icon" id="exportCsvIcon" aria-hidden="true"></span>
+                <span>Export CSV</span>
+              </button>
+            </div>
+            <p id="exportNote" class="form-note" aria-live="polite"></p>
+          </div>
+
+          <div class="divider" role="presentation"></div>
+
+          <div class="toggle-row">
+            <input type="checkbox" id="maskExportToggle">
+            <label for="maskExportToggle">Privacy masking on exports
+              <span class="toggle-help">Masks phone numbers and address-like text in the exported copy only. Your in-app data stays unchanged.</span>
+            </label>
+          </div>
+        </section>
+
+        <section class="card install-card" aria-labelledby="installTitle">
+          <div class="install-head">
+            <img src="./icons/icon-192.png" width="56" height="56" alt="" class="app-icon-preview">
+            <div>
+              <h2 id="installTitle">Install ReceiptSnap</h2>
+              <p class="muted">Works offline for capturing. Add it to your home screen.</p>
+            </div>
+          </div>
+          <div id="installGuide" class="install-guide"></div>
+          <button id="installAppBtn" class="btn btn-primary" type="button" hidden>Install app</button>
+        </section>
+
+        <section class="card about-card" aria-labelledby="aboutTitle">
+          <h2 id="aboutTitle">About</h2>
+          <p class="muted">ReceiptSnap <span id="appVersion">v1.0.0</span> · Made to run on free tiers.</p>
+        </section>
+      </section>
+    </main>
+
+    <!-- ============================= BOTTOM NAV ============================= -->
+    <nav class="bottom-nav" aria-label="Primary navigation">
+      <button class="tab" type="button" data-tab="home" aria-label="Home">
+        <span class="tab-icon" data-icon="home" aria-hidden="true"></span>
+        <span class="tab-label">Home</span>
+      </button>
+      <button class="tab" type="button" data-tab="snap" aria-label="Snap and Queue">
+        <span class="tab-icon-wrap">
+          <span class="tab-icon" data-icon="camera" aria-hidden="true"></span>
+          <span id="snapBadge" class="tab-badge" hidden></span>
+        </span>
+        <span class="tab-label">Snap</span>
+      </button>
+      <button class="tab" type="button" data-tab="analytics" aria-label="Analytics">
+        <span class="tab-icon" data-icon="chart" aria-hidden="true"></span>
+        <span class="tab-label">Analytics</span>
+      </button>
+      <button class="tab" type="button" data-tab="vault" aria-label="Vault and Sync">
+        <span class="tab-icon" data-icon="shield" aria-hidden="true"></span>
+        <span class="tab-label">Vault</span>
+      </button>
+    </nav>
+
+    <div id="toastRegion" class="toast-region" aria-live="polite" aria-atomic="false"></div>
+  </div>
+
+  <!-- ============================= FIELD EDITOR SUB-PAGE ============================= -->
+  <section id="editorPage" class="subpage" role="dialog" aria-modal="true" aria-labelledby="editorTitle" hidden>
+    <header class="subpage-head">
+      <button id="editorBackBtn" class="icon-btn" type="button" aria-label="Back">
+        <span id="editorBackIcon" aria-hidden="true"></span>
+      </button>
+      <h1 id="editorTitle" tabindex="-1">Review receipt</h1>
+      <span id="editorStatusChip" class="subpage-chip"></span>
+    </header>
+    <form id="editorForm" class="subpage-body" novalidate autocomplete="off">
+      <div id="editorDupWarning"></div>
+      <details id="editorImageWrap" class="editor-image" hidden>
+        <summary>Receipt image</summary>
+        <img id="editorImage" alt="Receipt preview">
+      </details>
+      <div id="editorFields" class="form-stack"></div>
+      <div id="editorGeneralError" class="banner banner-danger" role="alert" hidden></div>
+      <div class="editor-actions">
+        <button id="editorSaveBtn" type="submit" class="btn btn-primary btn-block">Save changes</button>
+        <button id="editorCancelBtn" type="button" class="btn btn-ghost btn-block">Cancel</button>
+      </div>
+    </form>
+  </section>
+
+  <!-- ============================= BOTTOM SHEET ============================= -->
+  <div id="sheetRoot" class="sheet-root" hidden>
+    <div class="sheet-scrim" id="sheetScrim"></div>
+    <section class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle" tabindex="-1">
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <header class="sheet-head">
+        <h2 id="sheetTitle"></h2>
+        <button id="sheetCloseBtn" class="icon-btn" type="button" aria-label="Close">
+          <span id="sheetCloseIcon" aria-hidden="true"></span>
+        </button>
+      </header>
+      <div id="sheetBody" class="sheet-body"></div>
+    </section>
+  </div>
+
+  <!-- Hidden file inputs -->
+  <input type="file" id="cameraInput" accept="image/*" capture="environment" class="visually-hidden" tabindex="-1" aria-hidden="true">
+  <input type="file" id="galleryInput" accept="image/*" class="visually-hidden" tabindex="-1" aria-hidden="true">
+
+  <datalist id="currencyList">
+    <option value="BDT"></option>
+    <option value="USD"></option>
+    <option value="EUR"></option>
+    <option value="GBP"></option>
+    <option value="INR"></option>
+    <option value="PKR"></option>
+    <option value="AED"></option>
+    <option value="SAR"></option>
+    <option value="MYR"></option>
+    <option value="SGD"></option>
+    <option value="JPY"></option>
+    <option value="CAD"></option>
+    <option value="AUD"></option>
+  </datalist>
+</body>
+</html>
