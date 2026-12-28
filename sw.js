@@ -3,7 +3,7 @@
  * - Never intercepts or caches backend POST calls.
  * - Waits for the page to confirm an update before activating (no mid-upload swap).
  */
-const SW_VERSION = "v1.0.0";
+const SW_VERSION = "v1.5.0";
 const CACHE_NAME = `receiptsnap-shell-${SW_VERSION}`;
 const PRECACHE = [
   "./",

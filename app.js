@@ -1,12 +1,15 @@
 /* ============================================================================
- * ReceiptSnap v1 — app.js
+ * ReceiptSnap v1.5 — app.js
  * Vanilla ES, no build step. All dynamic strings are rendered via textContent
- * and DOM APIs (never HTML parsing sinks).
+ * and DOM APIs (never innerHTML).
+ *
+ * v1.5 adds: Safe-to-Spend / runway impact, Passive Leakage Radar
+ * (recurring + overprice), and item-level price history.
  * ========================================================================== */
 (function () {
   'use strict';
 
-  const APP_VERSION = '1.0.0';
+  const APP_VERSION = '1.5.0';
   const DB_NAME = 'receiptsnap';
   const DB_VERSION = 1;
   const CONFIDENCE_UI_THRESHOLD = 0.80;
@@ -17,6 +20,18 @@
   const PREVIEW_MAX_DIM = 480;
   const BACKOFF_SECONDS = [2, 4, 8];
   const DONE_MEMORY_LIMIT = 12;
+
+  /* v1.5 insight constants (fixed thresholds, not user-editable) */
+  const MAX_ITEMS_PER_RECEIPT = 100;
+  const LEAK_RECUR_MIN_COUNT = 3;
+  const LEAK_RECUR_AMOUNT_TOLERANCE = 0.02;
+  const LEAK_MONTHLY_GAP_MIN = 28;
+  const LEAK_MONTHLY_GAP_MAX = 35;
+  const LEAK_WEEKLY_GAP_MIN = 6;
+  const LEAK_WEEKLY_GAP_MAX = 8;
+  const LEAK_OVERPRICE_MIN_PURCHASES = 3;
+  const LEAK_OVERPRICE_TRAILING_WINDOW = 3;
+  const LEAK_OVERPRICE_THRESHOLD = 0.10;
 
   const CATEGORIES = [
     'Groceries', 'Dining', 'Transport', 'Utilities', 'Rent', 'Shopping',
@@ -91,6 +106,8 @@
     download: ['M12 4v11', 'M8 11l4 4 4-4', 'M5 20h14'],
     close: ['M6 6l12 12', 'M18 6L6 18'],
     'chevron-left': ['M15 5l-7 7 7 7'],
+    'chevron-right': ['M9 5l7 7-7 7'],
+    tag: ['M20.6 13.4 12 22 2 12V2h10l8.6 8.6a2 2 0 0 1 0 2.8z', 'M7 7h.01'],
     eye: ['M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12z', 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z'],
     'eye-off': ['M3 3l18 18', 'M10.6 6.1A9.9 9.9 0 0 1 12 5.5c6.5 0 10 6.5 10 6.5a17 17 0 0 1-3.2 4', 'M6.5 7.6A17 17 0 0 0 2 12s3.5 6.5 10 6.5c1.3 0 2.5-.2 3.6-.5', 'M9.9 9.9a3 3 0 0 0 4.2 4.2'],
     receipt: ['M6 3h12v18l-3-2-3 2-3-2-3 2z', 'M9 8h6', 'M9 12h6'],
@@ -291,6 +308,71 @@
     return new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 }).format(Number(value) || 0);
   }
 
+  function currencyDigits(currency) {
+    const cur = String(currency || '').toUpperCase();
+    if (!/^[A-Z]{3}$/.test(cur)) return 2;
+    try {
+      return new Intl.NumberFormat('en-US', { style: 'currency', currency: cur }).resolvedOptions().maximumFractionDigits;
+    } catch (e) { return 2; }
+  }
+
+  /** Rounds to the currency's display precision (0 for BDT/JPY, 2 for USD). */
+  function roundToCurrency(amount, currency) {
+    const n = Number(amount);
+    if (!isFinite(n)) return 0;
+    const f = Math.pow(10, currencyDigits(currency));
+    return Math.round((n + (n >= 0 ? 1 : -1) * Number.EPSILON) * f) / f;
+  }
+
+  /** Money with currency code, trimming trailing zeros (BDT 412, BDT 1,234.50). */
+  function formatMoneyShort(amount, currency) {
+    const n = Number(amount);
+    const value = isFinite(n) ? n : 0;
+    const cur = String(currency || '').toUpperCase();
+    if (/^[A-Z]{3}$/.test(cur)) {
+      try {
+        return new Intl.NumberFormat('en-US', {
+          style: 'currency', currency: cur, currencyDisplay: 'code',
+          minimumFractionDigits: 0, maximumFractionDigits: 2
+        }).format(value);
+      } catch (e) { /* fall through */ }
+    }
+    const num = new Intl.NumberFormat('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 }).format(value);
+    return (cur ? cur + ' ' : '') + num;
+  }
+
+  function formatPercent(pct) {
+    const n = Math.abs(Number(pct) || 0);
+    return (Math.round(n * 10) / 10) + '%';
+  }
+
+  function addDaysIso(iso, days) {
+    const d = isoToLocalDate(String(iso || '').slice(0, 10));
+    if (!d) return '';
+    d.setDate(d.getDate() + Math.round(Number(days) || 0));
+    return localDateToIso(d);
+  }
+
+  function daysBetweenIso(fromIso, toIso) {
+    const a = isoToLocalDate(String(fromIso || '').slice(0, 10));
+    const b = isoToLocalDate(String(toIso || '').slice(0, 10));
+    if (!a || !b) return NaN;
+    return Math.round((Date.UTC(b.getFullYear(), b.getMonth(), b.getDate()) - Date.UTC(a.getFullYear(), a.getMonth(), a.getDate())) / 86400000);
+  }
+
+  function medianOf(values) {
+    const nums = (values || []).map(Number).filter(function (v) { return isFinite(v); }).sort(function (a, b) { return a - b; });
+    if (!nums.length) return NaN;
+    const mid = Math.floor(nums.length / 2);
+    return nums.length % 2 ? nums[mid] : (nums[mid - 1] + nums[mid]) / 2;
+  }
+
+  function daysLeftInMonth(now) {
+    const d = now || new Date();
+    const last = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
+    return Math.max(1, last - d.getDate() + 1);
+  }
+
   /* --------------------------------------------- field normalization (client) */
   function matchCategory(raw) {
     const s = String(raw === null || raw === undefined ? '' : raw).trim().toLowerCase();
@@ -379,6 +461,65 @@
     return { blank: false, valid: true, value: Math.round(n * 100) / 100 };
   }
 
+  /** Structured item-line normalization (mirrors the server's items[] shape). */
+  function parseItemNumber(value, decimals) {
+    if (value === null || value === undefined || value === '') return null;
+    if (typeof value === 'number') {
+      if (!isFinite(value) || value < 0 || value > 1e12) return null;
+      const f = Math.pow(10, decimals === undefined ? 2 : decimals);
+      return Math.round(value * f) / f;
+    }
+    const p = parseAmountClient(value);
+    if (p.valid && !p.blank) return p.value;
+    return null;
+  }
+
+  function normalizeItemList(value) {
+    if (!Array.isArray(value)) return [];
+    const out = [];
+    for (const raw of value) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      if (out.length >= MAX_ITEMS_PER_RECEIPT) break;
+      const rawName = raw.name === undefined || raw.name === null ? '' : raw.name;
+      let name = String(rawName)
+        .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u200B-\u200D\u2060\uFEFF]/g, '')
+        .replace(/\s+/g, ' ').trim();
+      if (!name) continue;
+      if (name.length > 120) name = name.slice(0, 120).trim();
+      const rawUnit = raw.unit === undefined || raw.unit === null ? '' : raw.unit;
+      const unit = String(rawUnit)
+        .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u200B-\u200D\u2060\uFEFF]/g, '')
+        .replace(/\s+/g, ' ').trim().slice(0, 16);
+      const qp = parseAmountClient(raw.quantity);
+      const quantity = (qp.valid && !qp.blank && qp.value > 0) ? qp.value : 1;
+      let unitPrice = parseItemNumber(raw.unitPrice, 4);
+      let lineTotal = parseItemNumber(raw.lineTotal, 2);
+      if (unitPrice === null && lineTotal !== null && quantity > 0) {
+        unitPrice = Math.round((lineTotal / quantity) * 10000) / 10000;
+      }
+      if (lineTotal === null && unitPrice !== null) lineTotal = round2(unitPrice * quantity);
+      out.push({ name: name, quantity: quantity, unit: unit, unitPrice: unitPrice, lineTotal: lineTotal });
+    }
+    return out;
+  }
+
+  /** Grouping key for price history: lowercase, trimmed, whitespace collapsed; size tokens stay. */
+  function itemKey(name) {
+    return String(name === null || name === undefined ? '' : name).replace(/\s+/g, ' ').trim().toLowerCase();
+  }
+
+  /** Normalized merchant key (letters, numbers, single spaces, lowercase). */
+  function shopKey(name) {
+    return String(name === null || name === undefined ? '' : name).toLowerCase()
+      .replace(/[^\p{L}\p{N}\s]/gu, '').replace(/\s+/g, ' ').trim();
+  }
+
+  function itemCompareKey(items) {
+    return JSON.stringify(normalizeItemList(items).map(function (it) {
+      return [it.name, it.quantity, it.unit, it.unitPrice];
+    }));
+  }
+
   function makeSoftKeyClient(fields) {
     const datePart = String(fields && fields.Date || '').trim();
     const shopPart = String(fields && fields.Shop_Name || '').toLowerCase()
@@ -391,7 +532,7 @@
   function blankFields() {
     return {
       Date: '', Shop_Name: '', Category: '', Currency: '', Subtotal: null, Tax: null,
-      Total_Amount: null, Payment_Method: '', Items_Summary: '', Warranty_Until: null
+      Total_Amount: null, Payment_Method: '', Items_Summary: '', Warranty_Until: null, items: []
     };
   }
 
@@ -410,7 +551,8 @@
       Total_Amount: total.valid && !total.blank ? total.value : null,
       Payment_Method: normalizePaymentClient(src.Payment_Method),
       Items_Summary: String(src.Items_Summary || ''),
-      Warranty_Until: isValidIsoDate(String(src.Warranty_Until || '')) ? String(src.Warranty_Until) : null
+      Warranty_Until: isValidIsoDate(String(src.Warranty_Until || '')) ? String(src.Warranty_Until) : null,
+      items: normalizeItemList(src.items)
     };
   }
 
@@ -636,12 +778,15 @@
   function computeBudgetSummary() {
     const base = effectiveCurrency();
     const monthKey = currentMonthKey();
+    const today = todayIso();
     let spend = 0;
     const byCategory = new Map();
     for (const row of state.cache) {
       if (!countedReceipt(row, base)) continue;
       const f = rowFields(row);
-      if (String(f.Date || '').slice(0, 7) !== monthKey) continue;
+      const dateStr = String(f.Date || '').slice(0, 10);
+      if (dateStr.slice(0, 7) !== monthKey) continue;
+      if (dateStr > today) continue; // future-dated receipts never count toward runway
       const amt = rowTotal(row);
       if (!(amt > 0)) continue;
       spend += amt;
@@ -654,7 +799,28 @@
     const ratio = budget > 0 ? spend / budget : 0;
     const level = ratio >= 1 ? 'danger' : ratio >= 0.75 ? 'warning' : 'success';
     const label = level === 'danger' ? 'Over budget' : level === 'warning' ? 'Getting close' : 'On track';
-    return { base: base, monthKey: monthKey, spend: spend, budget: budget, remaining: remaining, ratio: ratio, level: level, label: label, byCategory: byCategory };
+    const daysLeft = daysLeftInMonth();
+    const overBudget = budget > 0 && remaining < 0;
+    const safeToSpend = budget > 0 ? roundToCurrency(Math.max(0, remaining) / daysLeft, base) : 0;
+    return {
+      base: base, monthKey: monthKey, today: today, spend: spend, budget: budget, remaining: remaining,
+      ratio: ratio, level: level, label: label, byCategory: byCategory,
+      daysLeft: daysLeft, overBudget: overBudget, safeToSpend: safeToSpend
+    };
+  }
+
+  /** Contribution of one receipt to this month's runway (0 when excluded). */
+  function runwayContributionOf(fields, status, base, monthKey, today) {
+    if (!fields) return 0;
+    if (String(status || '').toLowerCase() === 'duplicate') return 0;
+    if (!base) return 0;
+    if (String(fields.Currency || '').toUpperCase() !== base) return 0;
+    const dateStr = String(fields.Date || '').slice(0, 10);
+    if (!isValidIsoDate(dateStr)) return 0;
+    if (dateStr.slice(0, 7) !== monthKey || dateStr > today) return 0;
+    const amt = Number(fields.Total_Amount);
+    if (!(amt > 0)) return 0;
+    return round2(amt);
   }
 
   function donutSlices(byCategory) {
@@ -788,6 +954,231 @@
       range: range, currency: currency, buckets: series, categories: categories,
       category: category, total: total, selectedKey: selectedKey,
       periodLabel: periodLabel, hasAny: series.some((s) => s.hasValue)
+    };
+  }
+
+  /* --------------------------------------------- v1.5 insights: leaks & prices */
+  function analyticsBounds(a) {
+    const buckets = (a && a.buckets) || [];
+    if (!buckets.length) return { start: '', end: '' };
+    const first = String(buckets[0].key || '');
+    const last = String(buckets[buckets.length - 1].key || '');
+    if (a.range === 'weekly') return { start: first, end: addDaysIso(last, 6) };
+    return { start: first + '-01', end: last + '-31' };
+  }
+
+  /** Counted base-currency receipts inside the period + category pill filter. */
+  function insightReceipts(bounds, category) {
+    const base = effectiveCurrency();
+    const today = todayIso();
+    const out = [];
+    for (const row of state.cache) {
+      if (!countedReceipt(row, base)) continue;
+      const f = rowFields(row);
+      const dateStr = String(f.Date || '').slice(0, 10);
+      if (!isValidIsoDate(dateStr)) continue;
+      if (dateStr > today) continue; // future-dated receipts never count
+      if (bounds && (dateStr < bounds.start || dateStr > bounds.end)) continue;
+      const cat = canonicalCategory(f.Category);
+      if (category && category !== 'all' && cat !== category) continue;
+      const amt = Number(f.Total_Amount);
+      out.push({
+        row: row, fields: f, id: row.receiptId, date: dateStr,
+        shop: String(f.Shop_Name || '').trim(), shopK: shopKey(f.Shop_Name),
+        amount: isFinite(amt) ? amt : 0, category: cat, currency: base
+      });
+    }
+    out.sort(function (x, y) {
+      if (x.date !== y.date) return x.date < y.date ? -1 : 1;
+      return String(x.id).localeCompare(String(y.id));
+    });
+    return out;
+  }
+
+  /**
+   * Recurring detection: same normalized merchant + amount within ±2%, at least
+   * 3 charges, every gap within 28–35 days (monthly) or 6–8 days (weekly).
+   */
+  function detectRecurringLeaks(receipts) {
+    const byShop = new Map();
+    for (const r of receipts) {
+      if (!r.shopK || !(r.amount > 0)) continue;
+      if (!byShop.has(r.shopK)) byShop.set(r.shopK, []);
+      byShop.get(r.shopK).push(r);
+    }
+    const cards = [];
+    for (const entry of byShop) {
+      const sk = entry[0], list = entry[1];
+      list.sort(function (a, b) {
+        if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+        return String(a.id).localeCompare(String(b.id));
+      });
+      const clusters = [];
+      for (const r of list) {
+        let target = null;
+        let bestDiff = Infinity;
+        for (const c of clusters) {
+          const anchor = c[c.length - 1].amount;
+          const diff = Math.abs(r.amount - anchor);
+          if (diff <= LEAK_RECUR_AMOUNT_TOLERANCE * anchor + 1e-9 && diff < bestDiff) {
+            bestDiff = diff;
+            target = c;
+          }
+        }
+        if (target) target.push(r);
+        else clusters.push([r]);
+      }
+      for (const c of clusters) {
+        if (c.length < LEAK_RECUR_MIN_COUNT) continue;
+        const gaps = [];
+        let validGaps = true;
+        for (let i = 1; i < c.length; i++) {
+          const g = daysBetweenIso(c[i - 1].date, c[i].date);
+          if (!(g > 0)) { validGaps = false; break; }
+          gaps.push(g);
+        }
+        if (!validGaps || !gaps.length) continue;
+        const monthly = gaps.every(function (g) { return g >= LEAK_MONTHLY_GAP_MIN && g <= LEAK_MONTHLY_GAP_MAX; });
+        const weekly = !monthly && gaps.every(function (g) { return g >= LEAK_WEEKLY_GAP_MIN && g <= LEAK_WEEKLY_GAP_MAX; });
+        if (!monthly && !weekly) continue;
+        const cadence = monthly ? 'monthly' : 'weekly';
+        const gapMedian = medianOf(gaps);
+        const last = c[c.length - 1], prev = c[c.length - 2];
+        const priceDelta = round2(last.amount - prev.amount);
+        const pricePct = prev.amount > 0 ? round2(((last.amount - prev.amount) / prev.amount) * 100) : 0;
+        cards.push({
+          kind: 'recurring', shopKey: sk, shop: last.shop || 'Merchant',
+          cadence: cadence, cadenceLabel: monthly ? 'month' : 'week',
+          expectedAmount: last.amount, previousAmount: prev.amount,
+          priceDelta: priceDelta, pricePct: pricePct,
+          nextDate: addDaysIso(last.date, gapMedian), lastDate: last.date,
+          count: c.length, category: last.category, currency: last.currency,
+          receiptIds: c.map(function (x) { return x.id; }), receipts: c
+        });
+      }
+    }
+    cards.sort(function (a, b) {
+      if (a.nextDate !== b.nextDate) return a.nextDate < b.nextDate ? -1 : 1;
+      return String(a.shop).localeCompare(String(b.shop));
+    });
+    return cards;
+  }
+
+  /**
+   * Overprice anomaly: same merchant + normalized item, latest unit price vs
+   * the trailing median of up to 3 earlier purchases; flag when > 10% higher.
+   */
+  function detectOverpriceLeaks(receipts) {
+    const groups = new Map();
+    for (const r of receipts) {
+      if (!r.shopK) continue;
+      const items = normalizeItemList(r.fields.items);
+      for (const it of items) {
+        if (it.unitPrice === null || it.unitPrice === undefined || !isFinite(it.unitPrice) || it.unitPrice <= 0) continue;
+        const key = r.shopK + '\u0001' + itemKey(it.name);
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push({
+          receiptId: r.id, date: r.date, shop: r.shop, shopK: r.shopK, category: r.category,
+          currency: r.currency, name: it.name, quantity: it.quantity, unit: it.unit || '',
+          unitPrice: it.unitPrice, lineTotal: it.lineTotal
+        });
+      }
+    }
+    const cards = [];
+    for (const entry of groups) {
+      const key = entry[0], list = entry[1];
+      if (list.length < LEAK_OVERPRICE_MIN_PURCHASES) continue;
+      list.sort(function (a, b) {
+        if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+        return String(a.receiptId).localeCompare(String(b.receiptId));
+      });
+      const latest = list[list.length - 1];
+      const prior = list.slice(0, -1).slice(-LEAK_OVERPRICE_TRAILING_WINDOW);
+      const usual = medianOf(prior.map(function (p) { return p.unitPrice; }));
+      if (!(usual > 0)) continue;
+      const pctExact = (latest.unitPrice - usual) / usual;
+      if (!(pctExact > LEAK_OVERPRICE_THRESHOLD)) continue;
+      cards.push({
+        kind: 'overprice', key: key, shopKey: latest.shopK, shop: latest.shop,
+        itemKey: itemKey(latest.name), name: latest.name, unit: latest.unit,
+        category: latest.category, currency: latest.currency,
+        latestPrice: latest.unitPrice, usualPrice: round2(usual),
+        pct: Math.round(pctExact * 1000) / 10, pctExact: pctExact,
+        spikeDate: latest.date, receiptId: latest.receiptId, purchases: list
+      });
+    }
+    cards.sort(function (a, b) {
+      if (b.pctExact !== a.pctExact) return b.pctExact - a.pctExact;
+      return String(a.name).localeCompare(String(b.name));
+    });
+    return cards;
+  }
+
+  /** Per-item price history grouped by normalized item key (size tokens kept). */
+  function computePriceHistory(receipts) {
+    const map = new Map();
+    for (const r of receipts) {
+      const items = normalizeItemList(r.fields.items);
+      for (const it of items) {
+        if (it.unitPrice === null || it.unitPrice === undefined || !isFinite(it.unitPrice) || it.unitPrice <= 0) continue;
+        const key = itemKey(it.name);
+        if (!key) continue;
+        if (!map.has(key)) map.set(key, { key: key, units: new Set(), purchases: [] });
+        const entry = map.get(key);
+        if (it.unit) entry.units.add(it.unit);
+        entry.purchases.push({
+          receiptId: r.id, date: r.date, shop: r.shop, shopK: r.shopK, category: r.category,
+          currency: r.currency, name: it.name, quantity: it.quantity, unit: it.unit || '',
+          unitPrice: it.unitPrice, lineTotal: it.lineTotal
+        });
+      }
+    }
+    const out = [];
+    for (const entry of map.values()) {
+      entry.purchases.sort(function (a, b) {
+        if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+        return String(a.receiptId).localeCompare(String(b.receiptId));
+      });
+      const n = entry.purchases.length;
+      const last = entry.purchases[n - 1];
+      const prev = n > 1 ? entry.purchases[n - 2] : null;
+      const delta = prev ? round2(last.unitPrice - prev.unitPrice) : null;
+      const deltaPct = prev && prev.unitPrice > 0 ? round2(((last.unitPrice - prev.unitPrice) / prev.unitPrice) * 100) : null;
+      const merchants = [];
+      const seen = new Set();
+      for (const p of entry.purchases) {
+        if (!p.shop || seen.has(p.shopK)) continue;
+        seen.add(p.shopK);
+        merchants.push(p.shop);
+      }
+      const unitList = Array.from(entry.units);
+      out.push({
+        key: entry.key, name: last.name, unit: last.unit || (unitList.length === 1 ? unitList[0] : ''),
+        purchases: entry.purchases, count: n, lastPrice: last.unitPrice, lastDate: last.date,
+        lastShop: last.shop, previousPrice: prev ? prev.unitPrice : null,
+        delta: delta, deltaPct: deltaPct, merchants: merchants,
+        currency: last.currency, category: last.category,
+        receiptIds: Array.from(new Set(entry.purchases.map(function (p) { return p.receiptId; })))
+      });
+    }
+    out.sort(function (a, b) {
+      const ac = a.count >= 2 ? 1 : 0, bc = b.count >= 2 ? 1 : 0;
+      if (ac !== bc) return bc - ac;
+      if (a.lastDate !== b.lastDate) return a.lastDate < b.lastDate ? 1 : -1;
+      return String(a.name).localeCompare(String(b.name));
+    });
+    return out;
+  }
+
+  function computeInsights(a) {
+    const bounds = analyticsBounds(a);
+    const receipts = insightReceipts(bounds, a && a.category);
+    return {
+      bounds: bounds,
+      receipts: receipts,
+      recurring: detectRecurringLeaks(receipts),
+      overprice: detectOverpriceLeaks(receipts),
+      priceHistory: computePriceHistory(receipts)
     };
   }
 
@@ -1077,6 +1468,10 @@
       class: 'hero-caption',
       text: 'Spent ' + formatMoney(summary.spend, cur) + ' of ' + formatMoney(summary.budget, cur) + ' budget'
     }));
+    const safeLine = 'Safe to spend ' + formatMoneyShort(summary.safeToSpend, cur) + ' / day · ' +
+      summary.daysLeft + (summary.daysLeft === 1 ? ' day' : ' days') + ' left' +
+      (summary.overBudget ? ' · over budget' : '');
+    main.appendChild(h('p', { class: 'hero-caption hero-safespend', text: safeLine }));
     appendChildren(hero, [
       main,
       h('button', { class: 'hero-cta', type: 'button', on: { click: openBudgetSheet } }, icon('edit'), 'Edit budget')
@@ -1365,7 +1760,7 @@
     return clone;
   }
 
-  function normalizeCacheFields(data, statusOverride) {
+  function normalizeCacheFields(data, statusOverride, fallbackItems) {
     const src = data || {};
     const total = parseAmountClient(src.Total_Amount);
     const sub = parseAmountClient(src.Subtotal);
@@ -1375,6 +1770,7 @@
       const n = Number(src.Confidence);
       if (isFinite(n)) conf = n;
     }
+    const items = Array.isArray(src.items) ? normalizeItemList(src.items) : normalizeItemList(fallbackItems);
     return {
       Date: String(src.Date || ''),
       Shop_Name: String(src.Shop_Name || ''),
@@ -1385,6 +1781,7 @@
       Total_Amount: total.valid && !total.blank ? total.value : null,
       Payment_Method: normalizePaymentClient(src.Payment_Method),
       Items_Summary: String(src.Items_Summary || ''),
+      items: items,
       Confidence: conf,
       Status: String(statusOverride || src.Status || 'verified').toLowerCase(),
       Warranty_Until: isValidIsoDate(String(src.Warranty_Until || '')) ? String(src.Warranty_Until) : null
@@ -1393,10 +1790,11 @@
 
   function cacheRecordFromResponse(receiptId, data, reviewStatus, fieldConfidence, existing) {
     const now = nowIso();
+    const fallbackItems = existing && existing.fields ? existing.fields.items : [];
     return {
       receiptId: receiptId,
       timestamp: (existing && existing.timestamp) || now,
-      fields: normalizeCacheFields(data, reviewStatus || (data && data.Status) || 'verified'),
+      fields: normalizeCacheFields(data, reviewStatus || (data && data.Status) || 'verified', fallbackItems),
       fieldConfidence: fieldConfidence || (existing && existing.fieldConfidence) || null,
       updatedAt: now
     };
@@ -1849,11 +2247,198 @@
     }
   }
 
-  function placeholderCard(iconName, title, text) {
-    return h('div', { class: 'placeholder-card' },
-      h('div', { class: 'ph-icon' }, icon(iconName)),
-      h('div', {}, h('h3', { text: title }), h('p', { text: text }))
+  function buildRecurringCard(card) {
+    const per = card.cadence === 'weekly' ? 'week' : 'month';
+    const title = card.shop || 'Merchant';
+    const line2 = formatMoneyShort(card.expectedAmount, card.currency) + ' / ' + per +
+      ' · next expected ' + formatShortDate(card.nextDate);
+    let priceLine;
+    if (card.priceDelta > 0) {
+      priceLine = 'Price up ' + formatMoneyShort(card.priceDelta, card.currency) + ' (+' + formatPercent(card.pricePct) + ') vs previous';
+    } else if (card.priceDelta < 0) {
+      priceLine = 'Price down ' + formatMoneyShort(Math.abs(card.priceDelta), card.currency) + ' (−' + formatPercent(card.pricePct) + ') vs previous';
+    } else {
+      priceLine = 'Same price as previous';
+    }
+    return h('button', {
+      class: 'leak-card is-recurring', type: 'button',
+      attrs: { 'aria-label': 'Recurring · ' + title + ' · ' + line2 + '. View receipts.' },
+      on: { click: function () { openLeakReceiptsSheet(card); } }
+    },
+      h('span', { class: 'leak-icon' }, icon('repeat')),
+      h('span', { class: 'leak-body' },
+        h('span', { class: 'leak-head' },
+          h('span', { class: 'leak-kicker', text: 'Recurring' }),
+          h('strong', { class: 'leak-title', text: title })
+        ),
+        h('span', { class: 'leak-line', text: line2 }),
+        h('span', { class: 'leak-sub', text: priceLine + ' · ' + card.count + ' charges' })
+      ),
+      h('span', { class: 'leak-chevron' }, icon('chevron-right'))
     );
+  }
+
+  function buildOverpriceCard(card, analyticsRef) {
+    const title = card.name + ' at ' + (card.shop || 'this shop');
+    const line2 = '+' + card.pct + '% vs your usual ' + formatMoneyShort(card.usualPrice, card.currency) +
+      ' · now ' + formatMoneyShort(card.latestPrice, card.currency);
+    return h('button', {
+      class: 'leak-card is-overprice', type: 'button',
+      attrs: { 'aria-label': 'Price up · ' + title + ' · ' + line2 + '. View price history.' },
+      on: { click: function () { openItemPriceSheet(card.itemKey, analyticsRef); } }
+    },
+      h('span', { class: 'leak-icon' }, icon('alert-triangle')),
+      h('span', { class: 'leak-body' },
+        h('span', { class: 'leak-head' },
+          h('span', { class: 'leak-kicker', text: 'Price up' }),
+          h('strong', { class: 'leak-title', text: title })
+        ),
+        h('span', { class: 'leak-line', text: line2 }),
+        h('span', { class: 'leak-sub', text: 'Latest ' + formatShortDate(card.spikeDate, true) + ' · usual based on ' + Math.min(card.purchases.length - 1, LEAK_OVERPRICE_TRAILING_WINDOW) + ' earlier purchases' })
+      ),
+      h('span', { class: 'leak-chevron' }, icon('chevron-right'))
+    );
+  }
+
+  function buildSparkline(values, tone) {
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('class', 'sparkline' + (tone ? ' is-' + tone : ''));
+    svg.setAttribute('viewBox', '0 0 100 28');
+    svg.setAttribute('role', 'img');
+    svg.setAttribute('aria-label', 'Unit price trend: ' + values.map(function (v) { return formatNumber(v); }).join(' to '));
+    const pts = values.slice(-10);
+    if (!pts.length) return svg;
+    const min = Math.min.apply(null, pts), max = Math.max.apply(null, pts);
+    const span = max - min;
+    const w = 100, hgt = 28, padX = 4, padY = 4;
+    function xy(i, v) {
+      const x = pts.length === 1 ? w / 2 : padX + (i * (w - padX * 2)) / (pts.length - 1);
+      const y = span === 0 ? hgt / 2 : (hgt - padY) - ((v - min) / span) * (hgt - padY * 2);
+      return [x, y];
+    }
+    if (pts.length > 1) {
+      const poly = document.createElementNS(SVG_NS, 'polyline');
+      poly.setAttribute('fill', 'none');
+      poly.setAttribute('stroke', 'currentColor');
+      poly.setAttribute('stroke-width', '2');
+      poly.setAttribute('stroke-linecap', 'round');
+      poly.setAttribute('stroke-linejoin', 'round');
+      poly.setAttribute('points', pts.map(function (v, i) {
+        const p = xy(i, v);
+        return p[0].toFixed(1) + ',' + p[1].toFixed(1);
+      }).join(' '));
+      svg.appendChild(poly);
+    }
+    pts.forEach(function (v, i) {
+      const p = xy(i, v);
+      const c = document.createElementNS(SVG_NS, 'circle');
+      c.setAttribute('cx', p[0].toFixed(1));
+      c.setAttribute('cy', p[1].toFixed(1));
+      c.setAttribute('r', i === pts.length - 1 ? '2.6' : '1.6');
+      c.setAttribute('fill', 'currentColor');
+      svg.appendChild(c);
+    });
+    return svg;
+  }
+
+  function buildPriceHistoryCard(entry, analyticsRef) {
+    const tone = entry.delta === null ? 'flat' : entry.delta > 0 ? 'up' : entry.delta < 0 ? 'down' : 'flat';
+    let deltaText = 'New';
+    if (entry.delta !== null) {
+      if (entry.delta > 0) deltaText = '+' + formatPercent(entry.deltaPct) + ' (+' + formatMoneyShort(entry.delta, entry.currency) + ')';
+      else if (entry.delta < 0) deltaText = '−' + formatPercent(entry.deltaPct) + ' (−' + formatMoneyShort(Math.abs(entry.delta), entry.currency) + ')';
+      else deltaText = 'No change';
+    }
+    const prevText = entry.previousPrice === null ? 'First purchase' : 'Previous ' + formatMoneyShort(entry.previousPrice, entry.currency);
+    const merchantText = entry.merchants.slice(0, 3).join(', ') +
+      (entry.merchants.length > 3 ? ' +' + (entry.merchants.length - 3) + ' more' : '');
+    const meta = entry.count + ' purchase' + (entry.count === 1 ? '' : 's') + (merchantText ? ' · ' + merchantText : '');
+    return h('button', {
+      class: 'ph-item', type: 'button',
+      attrs: {
+        'aria-label': entry.name + ', last paid ' + formatMoney(entry.lastPrice, entry.currency) +
+          (entry.delta !== null ? ', ' + deltaText + ' vs previous' : '') + '. View price history.'
+      },
+      on: { click: function () { openItemPriceSheet(entry.key, analyticsRef); } }
+    },
+      h('span', { class: 'ph-top' },
+        h('span', { class: 'ph-name-wrap' },
+          h('strong', { class: 'ph-name', text: entry.name }),
+          h('span', { class: 'ph-meta', text: formatShortDate(entry.lastDate, true) + (entry.unit ? ' · ' + entry.unit : '') })
+        ),
+        h('span', { class: 'ph-delta is-' + tone, text: deltaText })
+      ),
+      h('span', { class: 'ph-mid' },
+        h('span', { class: 'ph-price', text: 'Last ' + formatMoney(entry.lastPrice, entry.currency) }),
+        h('span', { class: 'ph-prev', text: prevText })
+      ),
+      h('span', { class: 'ph-bottom' },
+        buildSparkline(entry.purchases.map(function (p) { return p.unitPrice; }), tone),
+        h('span', { class: 'ph-meta', text: meta })
+      )
+    );
+  }
+
+  function openLeakReceiptsSheet(card) {
+    const rows = (card.receipts || []).slice().sort(function (a, b) {
+      if (a.date !== b.date) return a.date < b.date ? 1 : -1;
+      return String(a.id).localeCompare(String(b.id));
+    });
+    const body = [];
+    body.push(h('p', {
+      class: 'sheet-lead',
+      text: 'Possible ' + card.cadence + ' payment of about ' + formatMoneyShort(card.expectedAmount, card.currency) +
+        '. ' + card.count + ' matching charges in the selected period.'
+    }));
+    const stack = h('div', { class: 'stack' });
+    for (const r of rows) {
+      stack.appendChild(h('button', {
+        class: 'mini-receipt', type: 'button',
+        on: { click: function () { closeSheet(true); openReceiptEditorById(r.id); } }
+      },
+        h('span', { class: 'mini-receipt-main' },
+          h('strong', { text: r.shop || 'Receipt' }),
+          h('span', { class: 'caption', text: formatShortDate(r.date, true) + ' · ' + r.category })
+        ),
+        h('span', { class: 'mini-receipt-amt', text: formatMoney(r.amount, r.currency) })
+      ));
+    }
+    body.push(stack);
+    openSheet({ title: 'Recurring · ' + (card.shop || 'Receipts'), body: body });
+  }
+
+  function openItemPriceSheet(itemKeyValue, analyticsRef) {
+    const range = analyticsRef && analyticsRef.range === 'weekly' ? 'weekly' : 'monthly';
+    const ref = {
+      range: range,
+      category: (analyticsRef && analyticsRef.category) || 'all',
+      buckets: range === 'monthly' ? buildMonthlyBuckets() : buildWeeklyBuckets()
+    };
+    const insights = computeInsights(ref);
+    const entry = insights.priceHistory.find(function (p) { return p.key === itemKeyValue; });
+    if (!entry) { toast('info', 'No price history for this item in the current filter.'); return; }
+    const body = [];
+    body.push(h('p', {
+      class: 'sheet-lead',
+      text: entry.count + ' purchase' + (entry.count === 1 ? '' : 's') + ' in this period' +
+        (entry.merchants.length ? ' · ' + entry.merchants.join(', ') : '') +
+        ' · latest ' + formatMoney(entry.lastPrice, entry.currency)
+    }));
+    const stack = h('div', { class: 'stack' });
+    entry.purchases.slice().reverse().forEach(function (p) {
+      stack.appendChild(h('button', {
+        class: 'mini-receipt', type: 'button',
+        on: { click: function () { closeSheet(true); openReceiptEditorById(p.receiptId); } }
+      },
+        h('span', { class: 'mini-receipt-main' },
+          h('strong', { text: formatShortDate(p.date, true) + ' · ' + (p.shop || 'Receipt') }),
+          h('span', { class: 'caption', text: formatNumber(p.quantity) + (p.unit ? ' ' + p.unit : '') + ' × ' + formatMoneyShort(p.unitPrice, entry.currency) })
+        ),
+        h('span', { class: 'mini-receipt-amt', text: formatMoney(p.unitPrice, entry.currency) })
+      ));
+    });
+    body.push(stack);
+    openSheet({ title: entry.name, body: body });
   }
 
   function renderAnalytics() {
@@ -1958,16 +2543,31 @@
       }
     }
 
+    const insights = computeInsights(a);
     const leaks = $('leaksList');
     if (leaks) {
       clear(leaks);
-      leaks.appendChild(placeholderCard('alert-triangle', 'Overpay alerts', 'Leak detection is coming in v1.5 — keep capturing receipts to build your baseline.'));
-      leaks.appendChild(placeholderCard('repeat', 'Recurring payments', 'Recurring-payment detection is coming in v1.5 — keep capturing receipts to build your baseline.'));
+      if (!insights.recurring.length && !insights.overprice.length) {
+        leaks.appendChild(emptyState('check-circle', a.hasAny
+          ? 'No leaks spotted in this filter yet. Recurring charges (3+ at a steady monthly or weekly rhythm) and price jumps over 10% at the same shop show up here.'
+          : 'Leak detection needs receipts in this period. Capture a few receipts to build your baseline.'));
+      } else {
+        for (const card of insights.recurring) leaks.appendChild(buildRecurringCard(card));
+        for (const card of insights.overprice) leaks.appendChild(buildOverpriceCard(card, a));
+      }
     }
     const ph = $('priceHistory');
     if (ph) {
       clear(ph);
-      ph.appendChild(placeholderCard('chart', 'Item-level price history', 'Item-level price history needs item data from at least 2 purchases of the same item.'));
+      if (!insights.priceHistory.length) {
+        ph.appendChild(emptyState('chart', insights.receipts.length
+          ? 'No item prices in this filter yet. Add item lines when you review or enter a receipt to build price history.'
+          : 'Item-level price history needs receipts with item lines in this period.'));
+      } else {
+        const list = h('div', { class: 'ph-list' });
+        for (const entry of insights.priceHistory) list.appendChild(buildPriceHistoryCard(entry, a));
+        ph.appendChild(list);
+      }
     }
   }
 
@@ -2195,7 +2795,7 @@
 
 
   /* ------------------------------------------------------ Field editor (page) */
-  const EDITABLE_KEYS = ['Date', 'Shop_Name', 'Category', 'Currency', 'Subtotal', 'Tax', 'Total_Amount', 'Payment_Method', 'Items_Summary', 'Warranty_Until'];
+  const EDITABLE_KEYS = ['Date', 'Shop_Name', 'Category', 'Currency', 'Subtotal', 'Tax', 'Total_Amount', 'Payment_Method', 'Items_Summary', 'Warranty_Until', 'items'];
 
   function canonicalFromAny(src) {
     const f = src || {};
@@ -2212,7 +2812,8 @@
       Total_Amount: total.valid && !total.blank ? total.value : null,
       Payment_Method: normalizePaymentClient(f.Payment_Method),
       Items_Summary: normalizeItemsClient(f.Items_Summary),
-      Warranty_Until: isValidIsoDate(String(f.Warranty_Until || '')) ? String(f.Warranty_Until) : null
+      Warranty_Until: isValidIsoDate(String(f.Warranty_Until || '')) ? String(f.Warranty_Until) : null,
+      items: normalizeItemList(f.items)
     };
   }
 
@@ -2220,6 +2821,10 @@
     const base = canonicalFromAny(baseline || {});
     const changes = {};
     for (const k of EDITABLE_KEYS) {
+      if (k === 'items') {
+        if (itemCompareKey(next.items) !== itemCompareKey(base.items)) changes.items = normalizeItemList(next.items);
+        continue;
+      }
       const a = next[k] === undefined ? null : next[k];
       const b = base[k] === undefined ? null : base[k];
       const same = (a === b) || (a === '' && b === null) || (a === null && b === '');
@@ -2248,14 +2853,27 @@
       Subtotal: amtText(f.Subtotal, sub),
       Tax: amtText(f.Tax, tax),
       Items_Summary: String(f.Items_Summary || ''),
-      Warranty_Until: isValidIsoDate(String(f.Warranty_Until || '')) ? String(f.Warranty_Until) : ''
+      Warranty_Until: isValidIsoDate(String(f.Warranty_Until || '')) ? String(f.Warranty_Until) : '',
+      items: normalizeItemList(f.items).map(function (it) {
+        return {
+          name: it.name,
+          quantity: String(it.quantity),
+          unit: it.unit || '',
+          unitPrice: (it.unitPrice === null || it.unitPrice === undefined) ? '' : String(it.unitPrice)
+        };
+      })
     };
+  }
+
+  function blankItemRow() {
+    return { name: '', quantity: '', unit: '', unitPrice: '' };
   }
 
   function blankFormValues() {
     return {
       Shop_Name: '', Date: todayIso(), Total_Amount: '', Currency: settings.baseCurrency || '',
-      Category: '', Payment_Method: '', Subtotal: '', Tax: '', Items_Summary: '', Warranty_Until: ''
+      Category: '', Payment_Method: '', Subtotal: '', Tax: '', Items_Summary: '', Warranty_Until: '',
+      items: []
     };
   }
 
@@ -2280,6 +2898,33 @@
     if (!tax.valid) errors.Tax = 'Enter a number of 0 or more, or leave it blank.';
     const warranty = String(v.Warranty_Until || '').trim();
     if (warranty && !isValidIsoDate(warranty)) errors.Warranty_Until = 'Enter a valid date or leave it blank.';
+    const parsedItems = [];
+    const itemRows = Array.isArray(v.items) ? v.items : [];
+    for (let i = 0; i < itemRows.length; i++) {
+      const row = itemRows[i] || {};
+      const name = String(row.name || '').replace(/\s+/g, ' ').trim();
+      const qtyText = String(row.quantity === undefined || row.quantity === null ? '' : row.quantity).trim();
+      const unit = String(row.unit || '').replace(/\s+/g, ' ').trim().slice(0, 16);
+      const priceText = String(row.unitPrice === undefined || row.unitPrice === null ? '' : row.unitPrice).trim();
+      if (!name && !qtyText && !unit && !priceText) continue; // ignore fully blank rows
+      if (!name) { if (!errors.items) errors.items = 'Item line ' + (i + 1) + ' needs a name.'; continue; }
+      let qty = 1;
+      if (qtyText) {
+        const qp = parseAmountClient(qtyText);
+        if (!(qp.valid && !qp.blank && qp.value > 0)) { if (!errors.items) errors.items = 'Quantity for "' + name + '" must be a number greater than 0.'; continue; }
+        qty = qp.value;
+      }
+      let price = null;
+      if (priceText) {
+        const pp = parseAmountClient(priceText);
+        if (!(pp.valid && !pp.blank && pp.value >= 0)) { if (!errors.items) errors.items = 'Unit price for "' + name + '" must be a number of 0 or more.'; continue; }
+        price = Math.round(pp.value * 10000) / 10000;
+      }
+      parsedItems.push({
+        name: name.slice(0, 120), quantity: qty, unit: unit,
+        unitPrice: price, lineTotal: price === null ? null : round2(price * qty)
+      });
+    }
     const fields = {
       Date: errors.Date ? '' : date,
       Shop_Name: errors.Shop_Name ? '' : shop,
@@ -2290,7 +2935,8 @@
       Total_Amount: (total.valid && !total.blank) ? total.value : null,
       Payment_Method: normalizePaymentClient(v.Payment_Method),
       Items_Summary: normalizeItemsClient(v.Items_Summary),
-      Warranty_Until: (warranty && isValidIsoDate(warranty)) ? warranty : null
+      Warranty_Until: (warranty && isValidIsoDate(warranty)) ? warranty : null,
+      items: normalizeItemList(parsedItems)
     };
     return {
       ok: Object.keys(errors).length === 0,
@@ -2431,6 +3077,7 @@
         ed.dirty = true;
         setFieldError(ed, field, '');
         refreshEditorMarker(ed, field);
+        refreshEditorImpact(ed);
       };
       entry.control.addEventListener('input', onEdit);
       entry.control.addEventListener('change', onEdit);
@@ -2482,6 +3129,7 @@
         // If nothing was selected yet and the user picked one, make sure a tab stop exists.
         setFieldError(ed, field, '');
         refreshEditorMarker(ed, field);
+        refreshEditorImpact(ed);
       }
       if (!buttons.some((b) => b.getAttribute('tabindex') === '0') && buttons.length) buttons[0].setAttribute('tabindex', '0');
       group.addEventListener('keydown', function (ev) {
@@ -2520,14 +3168,144 @@
     const itemsEntry = shell('Items_Summary', 'Items (optional)', itemsInput);
     wireText(itemsEntry, 'Items_Summary');
 
+    // Structured item lines (optional; drive price history + leak detection)
+    if (!Array.isArray(ed.fields.items)) ed.fields.items = [];
+    const itemLinesWrap = h('div', { class: 'item-lines-list', id: 'ed-items-lines' });
+    const itemsGroup = h('div', { class: 'item-lines', attrs: { tabindex: '-1' } });
+    function renderItemLines() {
+      clear(itemLinesWrap);
+      const rows = ed.fields.items || [];
+      if (!rows.length) {
+        itemLinesWrap.appendChild(h('p', { class: 'item-lines-empty', text: 'No item lines yet. Add them to track unit prices over time.' }));
+      }
+      rows.forEach(function (row, idx) {
+        if (!row || typeof row !== 'object') { row = blankItemRow(); ed.fields.items[idx] = row; }
+        function itemInput(key, placeholder, ariaLabel, extra) {
+          const input = h('input', { type: 'text', autocomplete: 'off', placeholder: placeholder, attrs: { 'aria-label': ariaLabel } });
+          if (extra) for (const k of Object.keys(extra)) input.setAttribute(k, extra[k]);
+          input.value = row[key] === undefined || row[key] === null ? '' : String(row[key]);
+          input.dataset.itemField = key;
+          const onEdit = function () {
+            ed.fields.items[idx][key] = input.value;
+            ed.dirty = true;
+            setFieldError(ed, 'items', '');
+          };
+          input.addEventListener('input', onEdit);
+          input.addEventListener('change', onEdit);
+          return input;
+        }
+        const line = h('div', { class: 'item-line', dataset: { index: String(idx) } },
+          itemInput('name', 'Item name', 'Item ' + (idx + 1) + ' name', { maxlength: '120' }),
+          h('div', { class: 'item-line-nums' },
+            itemInput('quantity', 'Qty', 'Item ' + (idx + 1) + ' quantity', { inputmode: 'decimal', maxlength: '12' }),
+            itemInput('unit', 'Unit', 'Item ' + (idx + 1) + ' unit', { maxlength: '16' }),
+            itemInput('unitPrice', 'Unit price', 'Item ' + (idx + 1) + ' unit price', { inputmode: 'decimal', maxlength: '16' }),
+            h('button', {
+              class: 'icon-btn item-remove', type: 'button', attrs: { 'aria-label': 'Remove item ' + (idx + 1) },
+              on: { click: function () {
+                ed.fields.items.splice(idx, 1);
+                ed.dirty = true;
+                setFieldError(ed, 'items', '');
+                renderItemLines();
+              } }
+            }, icon('trash'))
+          )
+        );
+        itemLinesWrap.appendChild(line);
+      });
+    }
+    const itemAddBtn = h('button', {
+      class: 'btn btn-secondary item-add-btn', type: 'button',
+      on: { click: function () {
+        if (!Array.isArray(ed.fields.items)) ed.fields.items = [];
+        if (ed.fields.items.length >= MAX_ITEMS_PER_RECEIPT) {
+          setFieldError(ed, 'items', 'Up to ' + MAX_ITEMS_PER_RECEIPT + ' item lines per receipt.');
+          return;
+        }
+        ed.fields.items.push(blankItemRow());
+        ed.dirty = true;
+        setFieldError(ed, 'items', '');
+        renderItemLines();
+        const inputs = itemLinesWrap.querySelectorAll('.item-line:last-child input');
+        if (inputs.length) { try { inputs[0].focus(); } catch (e) { /* ignore */ } }
+      } }
+    }, icon('plus'), 'Add item line');
+    itemsGroup.appendChild(itemLinesWrap);
+    itemsGroup.appendChild(itemAddBtn);
+    const itemLinesEntry = shell('items', 'Item lines (optional)', itemsGroup, { group: true, help: 'Name, quantity and unit price for each line. Used for price history and leak alerts.' });
+    itemLinesEntry.control.setAttribute('aria-describedby', itemLinesEntry.error.id);
+    renderItemLines();
+
     // Warranty
     const warrantyInput = h('input', { type: 'date' });
     warrantyInput.value = ed.fields.Warranty_Until || '';
     const warrantyEntry = shell('Warranty_Until', 'Warranty ends (optional)', warrantyInput, { help: "Leave blank if the receipt doesn't mention a warranty." });
     wireText(warrantyEntry, 'Warranty_Until');
 
-    // Paint initial confidence markers.
+    // Paint initial confidence markers and the runway impact preview.
     for (const field of EDITABLE_KEYS) refreshEditorMarker(ed, field);
+    refreshEditorImpact(ed);
+  }
+
+  /** What this receipt does to runway if saved with the editor's current values. */
+  function computeEditorImpact(ed) {
+    if (!ed) return null;
+    const summary = computeBudgetSummary();
+    if (!(summary.budget > 0)) return { hasBudget: false };
+    let existingRow = null;
+    if (ed.kind === 'cache' && ed.receiptId) {
+      existingRow = state.cache.find(function (r) { return r && r.receiptId === ed.receiptId; }) || null;
+    } else if (ed.kind === 'queue-review' || ed.kind === 'queue-edit-op') {
+      existingRow = ed.receiptId ? (state.cache.find(function (r) { return r && r.receiptId === ed.receiptId; }) || null) : null;
+    }
+    const baseStatus = existingRow ? (rowStatus(existingRow) || 'verified') : 'verified';
+    const nextStatus = baseStatus === 'duplicate' ? 'duplicate' : 'verified';
+    const parsed = parseFormFields(ed.fields || {});
+    const fields = parsed.fields || {};
+    const oldContribution = existingRow
+      ? runwayContributionOf(rowFields(existingRow), baseStatus, summary.base, summary.monthKey, summary.today) : 0;
+    const newContribution = runwayContributionOf(fields, nextStatus, summary.base, summary.monthKey, summary.today);
+    const spendAfter = round2(summary.spend - oldContribution + newContribution);
+    const runwayAfter = round2(summary.budget - spendAfter);
+    const safeAfter = roundToCurrency(Math.max(0, runwayAfter) / summary.daysLeft, summary.base);
+    const delta = round2(newContribution - oldContribution);
+    return {
+      hasBudget: true, base: summary.base, spendAfter: spendAfter, runwayAfter: runwayAfter,
+      safeAfter: safeAfter, delta: delta, oldContribution: oldContribution,
+      newContribution: newContribution, daysLeft: summary.daysLeft,
+      overBudget: runwayAfter < 0, counts: newContribution > 0
+    };
+  }
+
+  function refreshEditorImpact(ed) {
+    const el = $('editorRunwayImpact');
+    if (!el) return;
+    clear(el);
+    if (!ed) { el.hidden = true; return; }
+    const info = computeEditorImpact(ed);
+    if (!info) { el.hidden = true; return; }
+    el.hidden = false;
+    el.className = 'impact-preview';
+    if (!info.hasBudget) {
+      el.appendChild(h('p', { class: 'impact-line', text: 'Set a monthly budget to see how this receipt changes your runway.' }));
+      return;
+    }
+    const d = info.delta;
+    const deltaText = d > 0
+      ? '(−' + formatMoneyShort(d, info.base) + ')'
+      : d < 0
+        ? '(+' + formatMoneyShort(Math.abs(d), info.base) + ')'
+        : '(−' + formatMoneyShort(0, info.base) + ')';
+    const runwayText = info.runwayAfter < 0
+      ? '−' + formatMoneyShort(Math.abs(info.runwayAfter), info.base)
+      : formatMoneyShort(info.runwayAfter, info.base);
+    let line = 'After this: runway ' + runwayText + ' ' + deltaText +
+      ', safe-to-spend ' + formatMoneyShort(info.safeAfter, info.base) + '/day';
+    if (info.overBudget) line += ' · over budget';
+    el.appendChild(h('p', { class: 'impact-line', text: line }));
+    if (!info.counts && (info.oldContribution > 0 || info.delta !== 0)) {
+      el.appendChild(h('p', { class: 'impact-note', text: "This receipt won't count toward this month's budget (duplicate, other currency, or outside this month)." }));
+    }
   }
 
   function focusFirstEditorIssue() {
@@ -2611,6 +3389,8 @@
     if (fieldsWrap) clear(fieldsWrap);
     const gen = $('editorGeneralError');
     if (gen) { gen.hidden = true; gen.textContent = ''; }
+    const impact = $('editorRunwayImpact');
+    if (impact) { impact.hidden = true; clear(impact); }
     if (!opts || !opts.skipFocus) {
       let target = ed.returnFocus && document.contains(ed.returnFocus) ? ed.returnFocus : null;
       if (!target) target = document.querySelector('.tab[aria-current="page"]');
@@ -4054,6 +4834,12 @@
       Total_Amount: f.Total_Amount === undefined ? null : f.Total_Amount,
       Payment_Method: f.Payment_Method || '',
       Items_Summary: f.Items_Summary || '',
+      items: normalizeItemList(f.items).map(function (it) {
+        return {
+          name: masked ? maskExportText(it.name) : it.name,
+          quantity: it.quantity, unit: it.unit, unitPrice: it.unitPrice, lineTotal: it.lineTotal
+        };
+      }),
       Confidence: f.Confidence === undefined ? null : f.Confidence,
       Status: rowStatus(row) || 'verified',
       Warranty_Until: f.Warranty_Until || null
