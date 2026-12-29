@@ -43,6 +43,8 @@
 
         <section id="heroCard" class="hero-card" aria-label="Remaining runway"></section>
 
+        <div id="homeWarrantyChip" class="home-warranty-chip" hidden></div>
+
         <section id="budgetCard" class="card budget-card" aria-label="Monthly budget progress"></section>
 
         <button id="homeScanBtn" class="btn btn-primary btn-scan" type="button">
@@ -90,10 +92,16 @@
           </button>
         </div>
 
-        <button id="snapManualBtn" class="btn btn-secondary btn-block" type="button">
-          <span id="snapManualIcon" class="btn-icon" aria-hidden="true"></span>
-          <span>Manual entry</span>
-        </button>
+        <div class="snap-secondary-actions">
+          <button id="snapVoiceBtn" class="btn btn-secondary btn-block" type="button">
+            <span id="snapVoiceIcon" class="btn-icon" aria-hidden="true"></span>
+            <span>Voice note</span>
+          </button>
+          <button id="snapManualBtn" class="btn btn-secondary btn-block" type="button">
+            <span id="snapManualIcon" class="btn-icon" aria-hidden="true"></span>
+            <span>Manual entry</span>
+          </button>
+        </div>
 
         <div class="section-head">
           <h2>Queue</h2>
@@ -216,7 +224,7 @@
 
           <div class="export-block">
             <h3>Warranty Vault</h3>
-            <p class="muted">Receipts that mention a warranty period. Full reminders arrive in v2.</p>
+            <p class="muted">Receipts with a warranty end date, grouped into Active, Expiring soon (within 30 days) and Expired. Search by shop or product, and export calendar reminders as .ics.</p>
             <button id="warrantyVaultBtn" type="button" class="btn btn-secondary">Open Warranty Vault</button>
           </div>
 
@@ -224,11 +232,55 @@
 
           <div class="export-block">
             <h3>Audit Packet</h3>
-            <p class="muted">Download cached receipts and totals for a month as JSON or CSV. Exports run on this device.</p>
-            <div class="field">
-              <label for="exportMonth">Month</label>
-              <input id="exportMonth" type="month">
+            <p class="muted">Generate an audit packet entirely on this device: a printable HTML report, a JSON data file and a SHA-256 checksum manifest. Nothing is sent to the backend.</p>
+            <div class="audit-grid">
+              <div class="field">
+                <label for="exportPeriodMode">Period</label>
+                <select id="exportPeriodMode">
+                  <option value="month">Whole month</option>
+                  <option value="range">Custom range</option>
+                </select>
+              </div>
+              <div class="field" id="exportMonthField">
+                <label for="exportMonth">Month</label>
+                <input id="exportMonth" type="month">
+              </div>
             </div>
+            <div class="audit-grid" id="exportRangeFields" hidden>
+              <div class="field">
+                <label for="exportStart">Start date</label>
+                <input id="exportStart" type="date">
+              </div>
+              <div class="field">
+                <label for="exportEnd">End date</label>
+                <input id="exportEnd" type="date">
+              </div>
+            </div>
+            <div class="field">
+              <label for="exportCategory">Category filter</label>
+              <select id="exportCategory">
+                <option value="all">All categories</option>
+              </select>
+              <p class="field-help">Optional. Split receipts count only the share that belongs to the chosen category.</p>
+            </div>
+            <div class="toggle-row audit-images-toggle">
+              <input type="checkbox" id="exportImagesToggle">
+              <label for="exportImagesToggle">Include on-device receipt images (optional)
+                <span class="toggle-help">Images exist only for receipts captured on this device. With privacy masking on, only images already redacted before upload are included.</span>
+              </label>
+            </div>
+            <div class="form-actions">
+              <button id="exportPacketBtn" type="button" class="btn btn-primary">
+                <span class="btn-icon" id="exportPacketIcon" aria-hidden="true"></span>
+                <span>Generate Audit Packet</span>
+              </button>
+            </div>
+            <p class="field-help">Downloads the HTML report, the JSON data file and a manifest with SHA-256 checksums together. Works offline.</p>
+
+            <div class="divider" role="presentation"></div>
+
+            <h3>Quick downloads</h3>
+            <p class="muted">Cached receipts and totals for the chosen month as JSON or CSV. These use the category filter above when one is selected, and CSV keeps the 15-column layout.</p>
             <div class="form-actions">
               <button id="exportJsonBtn" type="button" class="btn btn-secondary">
                 <span class="btn-icon" id="exportJsonIcon" aria-hidden="true"></span>
@@ -246,8 +298,8 @@
 
           <div class="toggle-row">
             <input type="checkbox" id="maskExportToggle">
-            <label for="maskExportToggle">Privacy masking on exports
-              <span class="toggle-help">Masks phone numbers and address-like text in the exported copy only. Your in-app data stays unchanged.</span>
+            <label for="maskExportToggle">Privacy masking on exports (recommended)
+              <span class="toggle-help">On by default. Masks phone numbers and address-like text with ••• in exported copies only, and limits Audit Packet images to ones already redacted before upload. Your in-app data stays unchanged.</span>
             </label>
           </div>
         </section>
@@ -266,7 +318,7 @@
 
         <section class="card about-card" aria-labelledby="aboutTitle">
           <h2 id="aboutTitle">About</h2>
-          <p class="muted">ReceiptSnap <span id="appVersion">v1.5.0</span> · Made to run on free tiers.</p>
+          <p class="muted">ReceiptSnap <span id="appVersion">v2.0.0</span> · Made to run on free tiers.</p>
           <p class="muted"><a href="./docs/README.md" target="_blank" rel="noopener">Documentation</a></p>
         </section>
       </section>
@@ -309,6 +361,7 @@
     </header>
     <form id="editorForm" class="subpage-body" novalidate autocomplete="off">
       <div id="editorDupWarning"></div>
+      <div id="editorVoiceNote" class="editor-voice-note" hidden></div>
       <div id="editorRunwayImpact" class="impact-preview" hidden></div>
       <details id="editorImageWrap" class="editor-image" hidden>
         <summary>Receipt image</summary>
@@ -318,6 +371,10 @@
       <div id="editorGeneralError" class="banner banner-danger" role="alert" hidden></div>
       <div class="editor-actions">
         <button id="editorSaveBtn" type="submit" class="btn btn-primary btn-block">Save changes</button>
+        <button id="editorVoiceBtn" type="button" class="btn btn-secondary btn-block" hidden>
+          <span id="editorVoiceIcon" class="btn-icon" aria-hidden="true"></span>
+          <span>Adjust by voice</span>
+        </button>
         <button id="editorCancelBtn" type="button" class="btn btn-ghost btn-block">Cancel</button>
       </div>
     </form>

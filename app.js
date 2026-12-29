@@ -1,20 +1,28 @@
 /* ============================================================================
- * ReceiptSnap v1.5 — app.js
+ * ReceiptSnap v2.0 — app.js
  * Vanilla ES, no build step. All dynamic strings are rendered via textContent
  * and DOM APIs (never innerHTML).
  *
- * v1.5 adds: Safe-to-Spend / runway impact, Passive Leakage Radar
+ * v1.5 added: Safe-to-Spend / runway impact, Passive Leakage Radar
  * (recurring + overprice), and item-level price history.
+ * v2.0 adds: Split receipts (Splits tab + editor lines), Voice notes and
+ * voice adjustments (prefill only), Warranty Vault (+ .ics), Audit Packet
+ * (HTML + JSON + SHA-256 manifest, optional on-device images).
  * ========================================================================== */
 (function () {
   'use strict';
 
-  const APP_VERSION = '1.5.0';
+  const APP_VERSION = '2.0.0';
   const DB_NAME = 'receiptsnap';
   const DB_VERSION = 1;
   const CONFIDENCE_UI_THRESHOLD = 0.80;
   const FETCH_TIMEOUT_MS = 45000;
   const BASE64_MAX_CHARS = 4 * 1024 * 1024;
+  const MAX_SPLITS_PER_RECEIPT = 20;
+  const SPLIT_SUM_TOLERANCE = 0.01;
+  const VOICE_MAX_SECONDS = 60;
+  const VOICE_MAX_BYTES = 3 * 1024 * 1024;
+    const WARRANTY_EXPIRING_DAYS = 30;
   const MAX_IMAGE_DIM = 1280;
   const JPEG_QUALITY = 0.75;
   const PREVIEW_MAX_DIM = 480;
@@ -125,7 +133,12 @@
     book: ['M4 5a2 2 0 0 1 2-2h13v16H6a2 2 0 0 0-2 2z', 'M8 7h7'],
     play: ['M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z', 'M10 8.5l6 3.5-6 3.5z'],
     repeat: ['M4 11a7 7 0 0 1 12-4l2 2', 'M18 4v5h-5', 'M20 13a7 7 0 0 1-12 4l-2-2', 'M6 20v-5h5'],
-    plane: ['M3 13l18-7-7 18-3-7z']
+    plane: ['M3 13l18-7-7 18-3-7z'],
+    mic: ['M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3z', 'M5 11a7 7 0 0 0 14 0', 'M12 18v3', 'M8 21h8'],
+    split: ['M6 4v5a5 5 0 0 0 5 5h8', 'M6 20v-5', 'M16 11l3 3-3 3'],
+    search: ['M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14z', 'M20 20l-4-4'],
+    clock: ['M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z', 'M12 7v5l3 2'],
+    file: ['M6 3h8l4 4v14H6z', 'M14 3v4h4', 'M9 12h6', 'M9 16h6']
   };
 
   const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -520,6 +533,52 @@
     }));
   }
 
+  /* ---- v2 splits: [{ category, amount, items }] — amounts must sum to Total_Amount (±0.01) ---- */
+  function normalizeSplitList(value) {
+    if (!Array.isArray(value)) return [];
+    const out = [];
+    for (const raw of value) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      if (out.length >= MAX_SPLITS_PER_RECEIPT) break;
+      const rawCat = raw.category === undefined || raw.category === null ? '' : String(raw.category).trim();
+      if (!rawCat) continue;
+      const amt = parseAmountClient(raw.amount);
+      if (!amt.valid || amt.blank || !(amt.value > 0)) continue;
+      const itemsText = String(raw.items === undefined || raw.items === null ? '' : raw.items)
+        .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+        .replace(/\s+/g, ' ').trim().slice(0, 300);
+      out.push({ category: matchCategory(rawCat) || canonicalCategory(rawCat), amount: round2(amt.value), items: itemsText });
+    }
+    return out;
+  }
+
+  function splitCompareKey(splits) {
+    return JSON.stringify(normalizeSplitList(splits).map(function (sp) {
+      return [sp.category, sp.amount, sp.items];
+    }));
+  }
+
+  function splitSum(splits) {
+    let sum = 0;
+    for (const sp of normalizeSplitList(splits)) sum += sp.amount;
+    return round2(sum);
+  }
+
+  function splitsBalanced(splits, total) {
+    const list = normalizeSplitList(splits);
+    if (!list.length) return true;
+    const t = Number(total);
+    if (total === null || total === undefined || total === '' || !isFinite(t)) return false;
+    return Math.abs(splitSum(list) - round2(t)) <= SPLIT_SUM_TOLERANCE + 1e-9;
+  }
+
+  /** Returns [{category, amount, items}] — split parts when present, else the parent category. */
+  function rowSplitParts(row) {
+    const splits = normalizeSplitList(rowFields(row).splits);
+    if (splits.length) return splits;
+    return [{ category: canonicalCategory(rowFields(row).Category), amount: rowTotal(row), items: '' }];
+  }
+
   function makeSoftKeyClient(fields) {
     const datePart = String(fields && fields.Date || '').trim();
     const shopPart = String(fields && fields.Shop_Name || '').toLowerCase()
@@ -532,7 +591,7 @@
   function blankFields() {
     return {
       Date: '', Shop_Name: '', Category: '', Currency: '', Subtotal: null, Tax: null,
-      Total_Amount: null, Payment_Method: '', Items_Summary: '', Warranty_Until: null, items: []
+      Total_Amount: null, Payment_Method: '', Items_Summary: '', Warranty_Until: null, items: [], splits: []
     };
   }
 
@@ -552,7 +611,8 @@
       Payment_Method: normalizePaymentClient(src.Payment_Method),
       Items_Summary: String(src.Items_Summary || ''),
       Warranty_Until: isValidIsoDate(String(src.Warranty_Until || '')) ? String(src.Warranty_Until) : null,
-      items: normalizeItemList(src.items)
+      items: normalizeItemList(src.items),
+      splits: normalizeSplitList(src.splits)
     };
   }
 
@@ -670,7 +730,7 @@
   /* ------------------------------------------------------- app state/settings */
   const settings = {
     backendUrl: '', appToken: '', monthlyBudget: 0, baseCurrency: '',
-    maskBeforeUpload: false, maskOnExport: false, lastSyncAt: '', lastStatus: null
+    maskBeforeUpload: false, maskOnExport: true, lastSyncAt: '', lastStatus: null
   };
 
   const state = {
@@ -687,7 +747,10 @@
     installPrompt: null,
     swRegistration: null,
     swWaiting: null,
-    lastDayKey: ''
+    lastDayKey: '',
+    warrantyUi: { query: '', group: 'all' },
+    voice: { active: false },
+    audit: { mode: 'month', category: 'all' }
   };
 
   function isConfigured() {
@@ -715,7 +778,8 @@
     settings.monthlyBudget = isFinite(Number(map.monthlyBudget)) && Number(map.monthlyBudget) > 0 ? Number(map.monthlyBudget) : 0;
     settings.baseCurrency = typeof map.baseCurrency === 'string' ? map.baseCurrency.toUpperCase() : '';
     settings.maskBeforeUpload = map.maskBeforeUpload === true;
-    settings.maskOnExport = map.maskOnExport === true;
+    // v2: masking on exports defaults ON until the user explicitly turns it off.
+    settings.maskOnExport = map.maskOnExport === undefined ? true : map.maskOnExport === true;
     settings.lastSyncAt = typeof map.lastSyncAt === 'string' ? map.lastSyncAt : '';
     const ls = map.lastStatus;
     if (ls && typeof ls === 'object' && ls.data && typeof ls.data === 'object') {
@@ -790,8 +854,11 @@
       const amt = rowTotal(row);
       if (!(amt > 0)) continue;
       spend += amt;
-      const cat = canonicalCategory(f.Category);
-      byCategory.set(cat, round2((byCategory.get(cat) || 0) + amt));
+      // v2: split receipts attribute each split amount to its category; the parent total counts once.
+      for (const part of rowSplitParts(row)) {
+        if (!(part.amount > 0)) continue;
+        byCategory.set(part.category, round2((byCategory.get(part.category) || 0) + part.amount));
+      }
     }
     spend = round2(spend);
     const budget = Number(settings.monthlyBudget) > 0 ? Number(settings.monthlyBudget) : 0;
@@ -901,8 +968,10 @@
     }
 
     // Categories available in the range (respecting the current range, not the category filter).
+    // v2: a receipt with splits contributes each split category; its parent Category is excluded.
     for (const row of counted) {
-      inPeriodAndAdd(String(rowFields(row).Date || ''), canonicalCategory(rowFields(row).Category), 0, true);
+      const dateStr = String(rowFields(row).Date || '');
+      for (const part of rowSplitParts(row)) inPeriodAndAdd(dateStr, part.category, 0, true);
     }
     const categories = Array.from(present.entries())
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
@@ -919,8 +988,16 @@
     let total = 0;
     for (const row of counted) {
       const f = rowFields(row);
-      const cat = canonicalCategory(f.Category);
-      if (category !== 'all' && cat !== category) continue;
+      const parts = rowSplitParts(row);
+      let amt;
+      if (category === 'all') {
+        amt = rowTotal(row); // parent Total_Amount counts once (split receipts unchanged)
+      } else {
+        amt = 0;
+        for (const part of parts) if (part.category === category) amt += part.amount;
+        amt = round2(amt);
+        if (!(amt > 0)) continue;
+      }
       const dateStr = String(f.Date || '');
       let idx = -1;
       if (range === 'monthly') {
@@ -933,7 +1010,6 @@
         }
       }
       if (idx === -1) continue;
-      const amt = rowTotal(row);
       if (!(amt > 0)) continue;
       series[idx].value += amt;
       series[idx].hasValue = true;
@@ -979,8 +1055,13 @@
       if (!isValidIsoDate(dateStr)) continue;
       if (dateStr > today) continue; // future-dated receipts never count
       if (bounds && (dateStr < bounds.start || dateStr > bounds.end)) continue;
-      const cat = canonicalCategory(f.Category);
-      if (category && category !== 'all' && cat !== category) continue;
+      let cat = canonicalCategory(f.Category);
+      if (category && category !== 'all') {
+        // A split receipt matches a category when any split part is in it.
+        const parts = rowSplitParts(row);
+        if (!parts.some(function (p) { return p.category === category; })) continue;
+        cat = category;
+      }
       const amt = Number(f.Total_Amount);
       out.push({
         row: row, fields: f, id: row.receiptId, date: dateStr,
@@ -1746,6 +1827,7 @@
     renderHomeStatusButton();
     renderOfflineBanner($('offlineBannerHome'));
     const summary = computeBudgetSummary();
+    renderWarrantyChip();
     renderHero(summary);
     renderBudgetCard(summary);
     renderDonut(summary);
@@ -1760,7 +1842,7 @@
     return clone;
   }
 
-  function normalizeCacheFields(data, statusOverride, fallbackItems) {
+  function normalizeCacheFields(data, statusOverride, fallbackItems, fallbackSplits) {
     const src = data || {};
     const total = parseAmountClient(src.Total_Amount);
     const sub = parseAmountClient(src.Subtotal);
@@ -1771,6 +1853,7 @@
       if (isFinite(n)) conf = n;
     }
     const items = Array.isArray(src.items) ? normalizeItemList(src.items) : normalizeItemList(fallbackItems);
+    const splits = src.splits !== undefined && src.splits !== null ? normalizeSplitList(src.splits) : normalizeSplitList(fallbackSplits);
     return {
       Date: String(src.Date || ''),
       Shop_Name: String(src.Shop_Name || ''),
@@ -1782,20 +1865,26 @@
       Payment_Method: normalizePaymentClient(src.Payment_Method),
       Items_Summary: String(src.Items_Summary || ''),
       items: items,
+      splits: splits,
       Confidence: conf,
       Status: String(statusOverride || src.Status || 'verified').toLowerCase(),
       Warranty_Until: isValidIsoDate(String(src.Warranty_Until || '')) ? String(src.Warranty_Until) : null
     };
   }
 
-  function cacheRecordFromResponse(receiptId, data, reviewStatus, fieldConfidence, existing) {
+  function cacheRecordFromResponse(receiptId, data, reviewStatus, fieldConfidence, existing, imagePreview, imageMasked) {
     const now = nowIso();
     const fallbackItems = existing && existing.fields ? existing.fields.items : [];
+    const fallbackSplits = existing && existing.fields ? existing.fields.splits : [];
+    const keepPreview = !!(imagePreview || (existing && existing.imagePreview));
     return {
       receiptId: receiptId,
       timestamp: (existing && existing.timestamp) || now,
-      fields: normalizeCacheFields(data, reviewStatus || (data && data.Status) || 'verified', fallbackItems),
+      fields: normalizeCacheFields(data, reviewStatus || (data && data.Status) || 'verified', fallbackItems, fallbackSplits),
       fieldConfidence: fieldConfidence || (existing && existing.fieldConfidence) || null,
+      // v2: optional on-device receipt thumbnail for Audit Packet images (never sent to the backend).
+      imagePreview: imagePreview || (existing && existing.imagePreview) || null,
+      imageMasked: imagePreview ? !!imageMasked : !!(existing && existing.imageMasked),
       updatedAt: now
     };
   }
@@ -2230,6 +2319,7 @@
     const body = [
       option('camera', 'Camera', 'Take a photo of the receipt', function () { closeSheet(true); triggerFilePicker('cameraInput', 'camera'); }),
       option('image', 'Gallery', 'Pick a photo or screenshot', function () { closeSheet(true); triggerFilePicker('galleryInput', 'gallery'); }),
+      option('mic', 'Voice note', 'Say the details — AI fills the editor for you to confirm', function () { closeSheet(true); openVoiceSheet(); }),
       option('edit', 'Manual entry', 'Type the details yourself — no AI needed', function () { closeSheet(true); openManualEditor(); })
     ];
     openSheet({ title: 'Add a receipt', body: body, initialFocus: body[0] });
@@ -2714,8 +2804,43 @@
     syncField($('currencyInput'), settings.baseCurrency || '');
     syncField($('maskUploadToggle'), settings.maskBeforeUpload, true);
     syncField($('maskExportToggle'), settings.maskOnExport, true);
+
+    // v2 Audit Packet controls
+    const modeEl = $('exportPeriodMode');
+    if (modeEl && !modeEl.value) modeEl.value = 'month';
+    const mode = modeEl && modeEl.value === 'range' ? 'range' : 'month';
+    const monthField = $('exportMonthField');
+    if (monthField) monthField.hidden = mode === 'range';
+    const rangeFields = $('exportRangeFields');
+    if (rangeFields) rangeFields.hidden = mode !== 'range';
     const monthInput = $('exportMonth');
     if (monthInput && !monthInput.value && monthInput.dataset.dirty !== '1') monthInput.value = currentMonthKey();
+    const monthRange = monthInput && monthInput.value ? monthDateRange(monthInput.value) : null;
+    const startInput = $('exportStart');
+    const endInput = $('exportEnd');
+    if (startInput && !startInput.value && startInput.dataset.dirty !== '1' && monthRange) startInput.value = monthRange.start;
+    if (endInput && !endInput.value && endInput.dataset.dirty !== '1' && monthRange) endInput.value = monthRange.end;
+    const catSel = $('exportCategory');
+    if (catSel) {
+      const prev = catSel.value || 'all';
+      const present = new Set();
+      for (const r of state.cache) {
+        if (!r) continue;
+        for (const part of rowSplitParts(r)) if (part.category) present.add(part.category);
+      }
+      const ordered = CATEGORIES.filter(function (c) { return present.has(c); })
+        .concat(Array.from(present).filter(function (c) { return CATEGORIES.indexOf(c) === -1; }).sort());
+      const wanted = ordered.join('|');
+      if (catSel.dataset.options !== wanted || !catSel.options.length) {
+        clear(catSel);
+        catSel.appendChild(h('option', { value: 'all', text: 'All categories' }));
+        for (const c of ordered) catSel.appendChild(h('option', { value: c, text: c }));
+        catSel.dataset.options = wanted;
+        catSel.value = (prev === 'all' || ordered.indexOf(prev) !== -1) ? prev : 'all';
+      }
+    }
+    const imagesToggle = $('exportImagesToggle');
+    if (imagesToggle && imagesToggle.dataset.touched !== '1') imagesToggle.checked = false;
   }
 
   function renderInstallGuide() {
@@ -2795,7 +2920,7 @@
 
 
   /* ------------------------------------------------------ Field editor (page) */
-  const EDITABLE_KEYS = ['Date', 'Shop_Name', 'Category', 'Currency', 'Subtotal', 'Tax', 'Total_Amount', 'Payment_Method', 'Items_Summary', 'Warranty_Until', 'items'];
+  const EDITABLE_KEYS = ['Date', 'Shop_Name', 'Category', 'Currency', 'Subtotal', 'Tax', 'Total_Amount', 'Payment_Method', 'Items_Summary', 'Warranty_Until', 'items', 'splits'];
 
   function canonicalFromAny(src) {
     const f = src || {};
@@ -2813,7 +2938,8 @@
       Payment_Method: normalizePaymentClient(f.Payment_Method),
       Items_Summary: normalizeItemsClient(f.Items_Summary),
       Warranty_Until: isValidIsoDate(String(f.Warranty_Until || '')) ? String(f.Warranty_Until) : null,
-      items: normalizeItemList(f.items)
+      items: normalizeItemList(f.items),
+      splits: normalizeSplitList(f.splits)
     };
   }
 
@@ -2823,6 +2949,10 @@
     for (const k of EDITABLE_KEYS) {
       if (k === 'items') {
         if (itemCompareKey(next.items) !== itemCompareKey(base.items)) changes.items = normalizeItemList(next.items);
+        continue;
+      }
+      if (k === 'splits') {
+        if (splitCompareKey(next.splits) !== splitCompareKey(base.splits)) changes.splits = normalizeSplitList(next.splits);
         continue;
       }
       const a = next[k] === undefined ? null : next[k];
@@ -2861,6 +2991,9 @@
           unit: it.unit || '',
           unitPrice: (it.unitPrice === null || it.unitPrice === undefined) ? '' : String(it.unitPrice)
         };
+      }),
+      splits: normalizeSplitList(f.splits).map(function (sp) {
+        return { category: sp.category, amount: String(sp.amount), items: sp.items || '' };
       })
     };
   }
@@ -2869,11 +3002,15 @@
     return { name: '', quantity: '', unit: '', unitPrice: '' };
   }
 
+  function blankSplitRow() {
+    return { category: '', amount: '', items: '' };
+  }
+
   function blankFormValues() {
     return {
       Shop_Name: '', Date: todayIso(), Total_Amount: '', Currency: settings.baseCurrency || '',
       Category: '', Payment_Method: '', Subtotal: '', Tax: '', Items_Summary: '', Warranty_Until: '',
-      items: []
+      items: [], splits: []
     };
   }
 
@@ -2925,6 +3062,34 @@
         unitPrice: price, lineTotal: price === null ? null : round2(price * qty)
       });
     }
+    // v2: split lines — category + amount (optional note). Blank rows are ignored;
+    // any non-empty split list must add up to Total_Amount within 0.01.
+    const parsedSplits = [];
+    const splitRows = Array.isArray(v.splits) ? v.splits : [];
+    for (let s = 0; s < splitRows.length; s++) {
+      const row = splitRows[s] || {};
+      const sCatRaw = String(row.category === undefined || row.category === null ? '' : row.category).trim();
+      const sAmtText = String(row.amount === undefined || row.amount === null ? '' : row.amount).trim();
+      const sNote = String(row.items === undefined || row.items === null ? '' : row.items).replace(/\s+/g, ' ').trim().slice(0, 300);
+      if (!sCatRaw && !sAmtText && !sNote) continue; // ignore fully blank split rows
+      if (!sCatRaw) { if (!errors.splits) errors.splits = 'Split line ' + (s + 1) + ' needs a category.'; continue; }
+      const sAmt = parseAmountClient(sAmtText);
+      if (!(sAmt.valid && !sAmt.blank && sAmt.value > 0)) { if (!errors.splits) errors.splits = 'Split line ' + (s + 1) + ' needs an amount greater than 0.'; continue; }
+      if (parsedSplits.length >= MAX_SPLITS_PER_RECEIPT) { if (!errors.splits) errors.splits = 'Up to ' + MAX_SPLITS_PER_RECEIPT + ' split lines per receipt.'; continue; }
+      parsedSplits.push({ category: matchCategory(sCatRaw) || canonicalCategory(sCatRaw), amount: round2(sAmt.value), items: sNote });
+    }
+    if (parsedSplits.length && !errors.splits) {
+      if (!(total.valid && !total.blank)) {
+        if (!errors.splits) errors.splits = 'Enter the receipt total before adding splits.';
+      } else {
+        let splitTotal = 0;
+        for (const sp of parsedSplits) splitTotal += sp.amount;
+        splitTotal = round2(splitTotal);
+        if (Math.abs(splitTotal - round2(total.value)) > SPLIT_SUM_TOLERANCE + 1e-9) {
+          errors.splits = 'Split amounts add up to ' + splitTotal.toFixed(2) + ', but the total is ' + round2(total.value).toFixed(2) + '. Adjust splits or total.';
+        }
+      }
+    }
     const fields = {
       Date: errors.Date ? '' : date,
       Shop_Name: errors.Shop_Name ? '' : shop,
@@ -2936,7 +3101,8 @@
       Payment_Method: normalizePaymentClient(v.Payment_Method),
       Items_Summary: normalizeItemsClient(v.Items_Summary),
       Warranty_Until: (warranty && isValidIsoDate(warranty)) ? warranty : null,
-      items: normalizeItemList(parsedItems)
+      items: normalizeItemList(parsedItems),
+      splits: normalizeSplitList(parsedSplits)
     };
     return {
       ok: Object.keys(errors).length === 0,
@@ -3078,6 +3244,7 @@
         setFieldError(ed, field, '');
         refreshEditorMarker(ed, field);
         refreshEditorImpact(ed);
+        if (field === 'Total_Amount') refreshSplitSummary();
       };
       entry.control.addEventListener('input', onEdit);
       entry.control.addEventListener('change', onEdit);
@@ -3236,6 +3403,127 @@
     itemLinesEntry.control.setAttribute('aria-describedby', itemLinesEntry.error.id);
     renderItemLines();
 
+    // v2: split across categories (optional; split amounts must add up to the total)
+    if (!Array.isArray(ed.fields.splits)) ed.fields.splits = [];
+    const splitLinesWrap = h('div', { class: 'split-lines-list', id: 'ed-splits-lines' });
+    const splitSumEl = h('p', { class: 'split-sum', id: 'ed-splits-sum', attrs: { 'aria-live': 'polite' } });
+    const splitsGroup = h('div', { class: 'item-lines split-lines' });
+    function refreshSplitSummary() {
+      const rows = Array.isArray(ed.fields.splits) ? ed.fields.splits : [];
+      let sum = 0, count = 0, bad = false;
+      for (const row of rows) {
+        if (!row) continue;
+        const cat = String(row.category || '').trim();
+        const amtText = String(row.amount === undefined || row.amount === null ? '' : row.amount).trim();
+        if (!cat && !amtText) continue;
+        count++;
+        const amt = parseAmountClient(amtText);
+        if (!(amt.valid && !amt.blank && amt.value > 0)) { bad = true; continue; }
+        sum += amt.value;
+      }
+      sum = round2(sum);
+      if (!count) {
+        splitSumEl.textContent = 'No splits — the whole receipt counts toward the chosen category.';
+        splitSumEl.className = 'split-sum';
+        return;
+      }
+      const totalParsed = parseAmountClient(ed.fields.Total_Amount);
+      if (bad || !(totalParsed.valid && !totalParsed.blank)) {
+        splitSumEl.textContent = 'Splits: ' + sum.toFixed(2) + ' so far — finish each split line and the total to check they match.';
+        splitSumEl.className = 'split-sum is-bad';
+        return;
+      }
+      const totalVal = round2(totalParsed.value);
+      if (Math.abs(sum - totalVal) <= SPLIT_SUM_TOLERANCE + 1e-9) {
+        splitSumEl.textContent = 'Splits add up to ' + sum.toFixed(2) + ' of ' + totalVal.toFixed(2) + ' ✓';
+        splitSumEl.className = 'split-sum is-ok';
+      } else {
+        splitSumEl.textContent = 'Splits add up to ' + sum.toFixed(2) + ', but the total is ' + totalVal.toFixed(2) + '. Adjust splits or total.';
+        splitSumEl.className = 'split-sum is-bad';
+      }
+    }
+    function renderSplitLines() {
+      clear(splitLinesWrap);
+      const rows = ed.fields.splits || [];
+      if (!rows.length) {
+        splitLinesWrap.appendChild(h('p', { class: 'item-lines-empty', text: 'No splits. Add split lines only when one receipt covers more than one category.' }));
+      }
+      rows.forEach(function (row, idx) {
+        if (!row || typeof row !== 'object') { row = blankSplitRow(); ed.fields.splits[idx] = row; }
+        const select = h('select', { class: 'split-cat', attrs: { 'aria-label': 'Split ' + (idx + 1) + ' category' } },
+          h('option', { value: '', text: 'Category' }),
+          CATEGORIES.map((c) => h('option', { value: c, text: c }))
+        );
+        select.value = row.category || '';
+        select.addEventListener('change', function () {
+          ed.fields.splits[idx].category = select.value;
+          ed.dirty = true;
+          setFieldError(ed, 'splits', '');
+          refreshSplitSummary();
+        });
+        const amtInput = h('input', { type: 'text', autocomplete: 'off', placeholder: 'Amount', attrs: { 'aria-label': 'Split ' + (idx + 1) + ' amount', inputmode: 'decimal', maxlength: '16' } });
+        amtInput.value = row.amount === undefined || row.amount === null ? '' : String(row.amount);
+        const onAmt = function () {
+          ed.fields.splits[idx].amount = amtInput.value;
+          ed.dirty = true;
+          setFieldError(ed, 'splits', '');
+          refreshSplitSummary();
+        };
+        amtInput.addEventListener('input', onAmt);
+        amtInput.addEventListener('change', onAmt);
+        const noteInput = h('input', { type: 'text', autocomplete: 'off', placeholder: 'Note or items (optional)', attrs: { 'aria-label': 'Split ' + (idx + 1) + ' note or items', maxlength: '300' } });
+        noteInput.value = row.items || '';
+        const onNote = function () {
+          ed.fields.splits[idx].items = noteInput.value;
+          ed.dirty = true;
+        };
+        noteInput.addEventListener('input', onNote);
+        noteInput.addEventListener('change', onNote);
+        const line = h('div', { class: 'split-line', dataset: { index: String(idx) } },
+          h('div', { class: 'split-line-main' },
+            select,
+            amtInput,
+            h('button', {
+              class: 'icon-btn item-remove', type: 'button', attrs: { 'aria-label': 'Remove split ' + (idx + 1) },
+              on: { click: function () {
+                ed.fields.splits.splice(idx, 1);
+                ed.dirty = true;
+                setFieldError(ed, 'splits', '');
+                renderSplitLines();
+                refreshSplitSummary();
+                refreshEditorImpact(ed);
+              } }
+            }, icon('trash'))
+          ),
+          noteInput
+        );
+        splitLinesWrap.appendChild(line);
+      });
+      refreshSplitSummary();
+    }
+    const splitAddBtn = h('button', {
+      class: 'btn btn-secondary item-add-btn', type: 'button',
+      on: { click: function () {
+        if (!Array.isArray(ed.fields.splits)) ed.fields.splits = [];
+        if (ed.fields.splits.length >= MAX_SPLITS_PER_RECEIPT) {
+          setFieldError(ed, 'splits', 'Up to ' + MAX_SPLITS_PER_RECEIPT + ' split lines per receipt.');
+          return;
+        }
+        ed.fields.splits.push(blankSplitRow());
+        ed.dirty = true;
+        setFieldError(ed, 'splits', '');
+        renderSplitLines();
+        const first = splitLinesWrap.querySelector('.split-line:last-child select');
+        if (first) { try { first.focus(); } catch (e) { /* ignore */ } }
+      } }
+    }, icon('split'), 'Add split');
+    splitsGroup.appendChild(splitLinesWrap);
+    splitsGroup.appendChild(splitSumEl);
+    splitsGroup.appendChild(splitAddBtn);
+    const splitsEntry = shell('splits', 'Split across categories (optional)', splitsGroup, { group: true, help: 'Split amounts must add up to the total. Category totals use the split amounts; the receipt is still counted once.' });
+    splitsEntry.control.setAttribute('aria-describedby', splitsEntry.error.id);
+    renderSplitLines();
+
     // Warranty
     const warrantyInput = h('input', { type: 'date' });
     warrantyInput.value = ed.fields.Warranty_Until || '';
@@ -3334,6 +3622,27 @@
       if (ed.dupInfo && ed.dupInfo.relatedReceiptId && ed.queueId) dupWrap.appendChild(buildDupCard(ed));
     }
 
+    const voiceNoteEl = $('editorVoiceNote');
+    if (voiceNoteEl) {
+      clear(voiceNoteEl);
+      const summary = String(ed.voiceSummary || '').trim();
+      const note = String(ed.voiceNote || '').trim();
+      if (summary || note) {
+        voiceNoteEl.hidden = false;
+        if (summary) voiceNoteEl.appendChild(h('p', { class: 'voice-summary', text: 'Heard: “' + summary + '”' }));
+        if (note) voiceNoteEl.appendChild(h('p', { class: 'voice-note-text' }, icon('mic'), h('span', { text: note })));
+      } else {
+        voiceNoteEl.hidden = true;
+      }
+    }
+
+    const editorVoiceBtn = $('editorVoiceBtn');
+    if (editorVoiceBtn) {
+      const canAdjust = !!(ed.receiptId && (ed.kind === 'cache' || ed.kind === 'queue-review' || ed.kind === 'queue-edit-op'));
+      editorVoiceBtn.hidden = !canAdjust;
+      editorVoiceBtn.disabled = false;
+    }
+
     const imgWrap = $('editorImageWrap'), img = $('editorImage');
     if (imgWrap && img) {
       if (ed.imageSrc) {
@@ -3383,6 +3692,10 @@
     if (img) img.removeAttribute('src');
     const dupWrap = $('editorDupWarning');
     if (dupWrap) clear(dupWrap);
+    const voiceNoteEl = $('editorVoiceNote');
+    if (voiceNoteEl) { clear(voiceNoteEl); voiceNoteEl.hidden = true; }
+    const editorVoiceBtn = $('editorVoiceBtn');
+    if (editorVoiceBtn) { editorVoiceBtn.hidden = true; editorVoiceBtn.disabled = false; }
     const chipWrap = $('editorStatusChip');
     if (chipWrap) clear(chipWrap);
     const fieldsWrap = $('editorFields');
@@ -3488,7 +3801,7 @@
         baseline: canonicalFromAny(baselineFields),
         fieldConfidence: fc,
         dupInfo: (item.relatedReceiptId && !pendingUpdate) ? { relatedReceiptId: item.relatedReceiptId } : null,
-        imageSrc: item.previewDataUrl || null,
+        imageSrc: item.previewDataUrl || (cacheRow && cacheRow.imagePreview) || null,
         title: isReview ? 'Review receipt' : 'Edit receipt',
         chip: statusChip(statusForChip),
         saveLabel: 'Save changes', cancelLabel: 'Cancel',
@@ -3526,7 +3839,7 @@
       baseline: canonicalFromAny(row.fields),
       fieldConfidence: fc,
       dupInfo: null,
-      imageSrc: null,
+      imageSrc: row.imagePreview || null,
       title: status === 'needs_review' ? 'Review receipt' : 'Edit receipt',
       chip: statusChip(status),
       saveLabel: 'Save changes', cancelLabel: 'Cancel',
@@ -3595,6 +3908,22 @@
 
   async function saveManualKind(ed, fields, zeroConfirmed) {
     const now = nowIso();
+    // Voice-prefilled receipts carry the AI extraction Confidence so the backend
+    // applies the normal Confidence / Status flow when the user confirms.
+    let voiceConf = (ed.kind === 'manual-new' && typeof ed.voiceConfidence === 'number' && isFinite(ed.voiceConfidence))
+      ? ed.voiceConfidence : null;
+    let existingItem = null;
+    if (ed.kind !== 'manual-new') {
+      try { existingItem = await dbGet('queue', ed.queueId); } catch (e) { existingItem = null; }
+      if (voiceConf === null && existingItem && existingItem.manualData && existingItem.manualData.fields &&
+          typeof existingItem.manualData.fields.Confidence === 'number' && isFinite(existingItem.manualData.fields.Confidence)) {
+        voiceConf = existingItem.manualData.fields.Confidence;
+      }
+    }
+    if (voiceConf !== null) {
+      voiceConf = Math.round(Math.max(0, Math.min(1, voiceConf)) * 100) / 100;
+      fields.Confidence = voiceConf;
+    }
     const softKey = makeSoftKeyClient(fields);
     const data = Object.assign({}, fields);
     try {
@@ -3608,7 +3937,7 @@
         };
         await dbPut('queue', item);
       } else {
-        const item = await dbGet('queue', ed.queueId);
+        const item = existingItem || await dbGet('queue', ed.queueId);
         if (!item) throw userError('This queue item no longer exists. Close the editor and check the queue.');
         if (item.status === 'syncing') throw userError('This item is already syncing. Try again in a moment.');
         item.pendingOp = 'manual';
@@ -3663,8 +3992,10 @@
       const nextCache = {
         receiptId: cacheRow.receiptId,
         timestamp: cacheRow.timestamp || now,
-        fields: normalizeCacheFields(Object.assign({}, cacheRow.fields, parsedCanonical, { Status: newStatus }), newStatus),
+        fields: normalizeCacheFields(Object.assign({}, cacheRow.fields, parsedCanonical, { Status: newStatus }), newStatus, cacheRow.fields.items, cacheRow.fields.splits),
         fieldConfidence: cacheRow.fieldConfidence || null,
+        imagePreview: cacheRow.imagePreview || null,
+        imageMasked: !!cacheRow.imageMasked,
         updatedAt: now
       };
       try {
@@ -3725,8 +4056,10 @@
     const nextCache = {
       receiptId: targetId,
       timestamp: (cacheRow && cacheRow.timestamp) || (backup && backup.timestamp) || now,
-      fields: normalizeCacheFields(Object.assign({}, baseFields, parsedCanonical, { Status: newStatus }), newStatus),
+      fields: normalizeCacheFields(Object.assign({}, baseFields, parsedCanonical, { Status: newStatus }), newStatus, baseFields.items, baseFields.splits),
       fieldConfidence: (cacheRow && cacheRow.fieldConfidence) || null,
+      imagePreview: (cacheRow && cacheRow.imagePreview) || (backup && backup.imagePreview) || null,
+      imageMasked: (cacheRow && cacheRow.imagePreview) ? !!cacheRow.imageMasked : !!(backup && backup.imageMasked),
       updatedAt: now
     };
     try {
@@ -4063,7 +4396,7 @@
     const rid = res.receiptId;
     const data = res.data || {};
     const fc = data.fieldConfidence || null;
-    const rec = cacheRecordFromResponse(rid, data, 'verified', fc, existingCacheRow(rid));
+    const rec = cacheRecordFromResponse(rid, data, 'verified', fc, existingCacheRow(rid), item.previewDataUrl || null, !!item.masked);
     try { await dbPut('cache', rec); } catch (e) { /* keep going: queue item will be removed below only if cache stored */ throw e; }
     try { await dbDelete('queue', item.id); } catch (e) { /* ignore */ }
     await noteSyncSuccess(now);
@@ -4078,7 +4411,7 @@
     const data = res.data || {};
     const fc = data.fieldConfidence || null;
     const related = res.relatedReceiptId || item.relatedReceiptId || null;
-    const rec = cacheRecordFromResponse(rid, data, 'needs_review', fc, existingCacheRow(rid));
+    const rec = cacheRecordFromResponse(rid, data, 'needs_review', fc, existingCacheRow(rid), item.previewDataUrl || null, !!item.masked);
     try { await dbPut('cache', rec); } catch (e) { throw e; }
     item.status = 'needs_review';
     item.pendingOp = null;
@@ -4115,7 +4448,7 @@
     const data = res.data || null;
     if (rid && data && !existingCacheRow(rid)) {
       const st = String(data.Status || 'verified').toLowerCase() || 'verified';
-      await upsertCacheRecord(cacheRecordFromResponse(rid, data, st, null, null));
+      await upsertCacheRecord(cacheRecordFromResponse(rid, data, st, null, null, item.previewDataUrl || null, !!item.masked));
     }
     item.status = 'duplicate';
     item.pendingOp = null;
@@ -4147,7 +4480,7 @@
     const data = res.data || {};
     let rec = null;
     if (rid && data && typeof data === 'object' && Object.keys(data).length) {
-      rec = cacheRecordFromResponse(rid, data, res.reviewStatus || data.Status || 'verified', data.fieldConfidence || null, existingCacheRow(rid));
+      rec = cacheRecordFromResponse(rid, data, res.reviewStatus || data.Status || 'verified', data.fieldConfidence || null, existingCacheRow(rid), item.previewDataUrl || null, !!item.masked);
       await upsertCacheRecord(rec);
     }
     try { await dbDelete('queue', item.id); } catch (e) { /* ignore */ }
@@ -4840,6 +5173,9 @@
           quantity: it.quantity, unit: it.unit, unitPrice: it.unitPrice, lineTotal: it.lineTotal
         };
       }),
+      splits: normalizeSplitList(f.splits).map(function (sp) {
+        return { category: sp.category, amount: sp.amount, items: masked ? maskExportText(sp.items || '') : (sp.items || '') };
+      }),
       Confidence: f.Confidence === undefined ? null : f.Confidence,
       Status: rowStatus(row) || 'verified',
       Warranty_Until: f.Warranty_Until || null
@@ -4847,21 +5183,85 @@
     if (masked) {
       out.Shop_Name = maskExportText(out.Shop_Name);
       out.Items_Summary = maskExportText(out.Items_Summary);
+      out.Payment_Method = maskExportText(out.Payment_Method);
     }
     return out;
   }
 
-  function exportRowsForMonth(monthKey) {
+  function monthDateRange(monthKey) {
+    const m = /^(\d{4})-(0[1-9]|1[0-2])$/.exec(String(monthKey || ''));
+    if (!m) return null;
+    const y = +m[1], mo = +m[2];
+    const lastDay = new Date(y, mo, 0).getDate();
+    return { start: m[1] + '-' + m[2] + '-01', end: m[1] + '-' + m[2] + '-' + pad2(lastDay) };
+  }
+
+  function exportRowsForRange(startIso, endIso) {
     return state.cache.filter(function (r) {
       if (!r) return false;
-      const d = String(rowFields(r).Date || '');
-      return d.slice(0, 7) === monthKey;
+      const d = String(rowFields(r).Date || '').slice(0, 10);
+      return isValidIsoDate(d) && d >= startIso && d <= endIso;
     }).sort(function (a, b) {
       const da = String(rowFields(a).Date || ''), db = String(rowFields(b).Date || '');
       if (da < db) return -1;
       if (da > db) return 1;
       return String(a.timestamp || '').localeCompare(String(b.timestamp || ''));
     });
+  }
+
+  function exportRowsForMonth(monthKey) {
+    const rg = monthDateRange(monthKey);
+    if (!rg) return [];
+    return exportRowsForRange(rg.start, rg.end);
+  }
+
+  /** True when the row matches a category filter (split-aware). */
+  function rowMatchesExportCategory(row, category) {
+    if (!category || category === 'all') return true;
+    return rowSplitParts(row).some(function (part) { return part.category === category && part.amount > 0; });
+  }
+
+  function exportRowsForSelection(rg, category) {
+    return exportRowsForRange(rg.start, rg.end).filter(function (r) {
+      return rowMatchesExportCategory(r, category);
+    });
+  }
+
+  /** Reads the Export/Audit Packet form controls. Returns {ok, ...} or {ok:false, error}. */
+  function readExportOptions() {
+    const modeEl = $('exportPeriodMode');
+    const mode = modeEl && modeEl.value === 'range' ? 'range' : 'month';
+    const catEl = $('exportCategory');
+    const category = catEl && catEl.value ? catEl.value : 'all';
+    const imgEl = $('exportImagesToggle');
+    const includeImages = !!(imgEl && imgEl.checked);
+    if (mode === 'month') {
+      const monthInput = $('exportMonth');
+      const month = String((monthInput && monthInput.value) || '').trim();
+      const rg = monthDateRange(month);
+      if (!rg) return { ok: false, error: 'Choose a month to export.' };
+      return {
+        ok: true, mode: 'month', start: rg.start, end: rg.end, month: month,
+        label: monthLabel(month), slug: month, category: category, includeImages: includeImages
+      };
+    }
+    const start = String(($('exportStart') && $('exportStart').value) || '').trim();
+    const end = String(($('exportEnd') && $('exportEnd').value) || '').trim();
+    if (!isValidIsoDate(start) || !isValidIsoDate(end)) {
+      return { ok: false, error: 'Choose a start date and an end date for the custom range.' };
+    }
+    if (start > end) return { ok: false, error: 'The start date must be on or before the end date.' };
+    return {
+      ok: true, mode: 'range', start: start, end: end, month: '',
+      label: formatShortDate(start, true) + ' – ' + formatShortDate(end, true),
+      slug: start + '_to_' + end, category: category, includeImages: includeImages
+    };
+  }
+
+  function exportTimestamp(d) {
+    const dt = d || new Date();
+    return String(dt.getFullYear()) + pad2(dt.getMonth() + 1) + pad2(dt.getDate()) + '-' +
+      pad2(dt.getHours()) + pad2(dt.getMinutes()) + pad2(dt.getSeconds());
   }
 
   function csvCell(value, isText) {
@@ -4872,40 +5272,335 @@
     return s;
   }
 
-  function buildAuditPacket(monthKey, rows, masked) {
-    const base = effectiveCurrency();
-    const outRows = rows.map(function (r) { return exportRowFromCache(r, masked); });
-    const byCategory = {};
+  /**
+   * Totals for the Audit Packet. Split receipts attribute their split amounts
+   * to the split categories while the parent total is counted once.
+   * With a category filter, counted receipts/totals reflect only that category's share.
+   */
+  function buildAuditTotals(rows, category) {
+    const base = effectiveCurrency() || '';
+    const filter = category && category !== 'all' ? category : 'all';
+    const byCat = new Map();
     let counted = 0, total = 0, duplicates = 0, otherCur = 0;
     for (const row of rows) {
       const st = rowStatus(row);
       if (st === 'duplicate') { duplicates++; continue; }
       const cur = String(rowFields(row).Currency || '').toUpperCase();
       if (!base || cur !== base) { otherCur++; continue; }
-      const amt = rowTotal(row);
-      counted++;
-      total += amt;
-      const cat = canonicalCategory(rowFields(row).Category);
-      byCategory[cat] = round2((byCategory[cat] || 0) + amt);
+      if (filter === 'all') {
+        const amt = rowTotal(row);
+        if (!(amt > 0)) continue;
+        counted++;
+        total += amt;
+        for (const part of rowSplitParts(row)) {
+          if (!(part.amount > 0)) continue;
+          byCat.set(part.category, round2((byCat.get(part.category) || 0) + part.amount));
+        }
+      } else {
+        let share = 0;
+        for (const part of rowSplitParts(row)) if (part.category === filter) share += part.amount;
+        share = round2(share);
+        if (!(share > 0)) continue;
+        counted++;
+        total += share;
+        byCat.set(filter, round2((byCat.get(filter) || 0) + share));
+      }
     }
+    const byCategory = {};
+    for (const c of CATEGORIES) {
+      if (byCat.has(c)) { byCategory[c] = round2(byCat.get(c)); byCat.delete(c); }
+    }
+    for (const pair of byCat) byCategory[pair[0]] = round2(pair[1]);
     return {
+      baseCurrency: base,
+      categoryFilter: filter === 'all' ? null : filter,
+      countedReceipts: counted,
+      totalSpent: round2(total),
+      byCategory: byCategory,
+      excludedDuplicates: duplicates,
+      excludedOtherCurrencies: otherCur
+    };
+  }
+
+  /** Anomaly entries (recurring + overprice) for the packet's rows and category filter. */
+  function buildAuditAnomalies(rows, category, masked) {
+    const base = effectiveCurrency();
+    const these = [];
+    for (const row of rows) {
+      if (!countedReceipt(row, base)) continue;
+      const f = rowFields(row);
+      const dateStr = String(f.Date || '').slice(0, 10);
+      if (!isValidIsoDate(dateStr)) continue;
+      let cat = canonicalCategory(f.Category);
+      if (category && category !== 'all') {
+        const parts = rowSplitParts(row);
+        if (!parts.some(function (p) { return p.category === category; })) continue;
+        cat = category;
+      }
+      const amt = Number(f.Total_Amount);
+      these.push({
+        row: row, fields: f, id: row.receiptId, date: dateStr,
+        shop: String(f.Shop_Name || '').trim(), shopK: shopKey(f.Shop_Name),
+        amount: isFinite(amt) ? amt : 0, category: cat, currency: base
+      });
+    }
+    these.sort(function (x, y) {
+      if (x.date !== y.date) return x.date < y.date ? -1 : 1;
+      return String(x.id).localeCompare(String(y.id));
+    });
+    const txt = function (s) { return masked ? maskExportText(s) : s; };
+    const recurring = detectRecurringLeaks(these).map(function (c) {
+      return {
+        kind: 'recurring', shop: txt(c.shop), shopKey: c.shopKey, cadence: c.cadence,
+        expectedAmount: c.expectedAmount, priceDelta: c.priceDelta, pricePct: c.pricePct,
+        currency: c.currency, count: c.count, lastDate: c.lastDate, nextDate: c.nextDate,
+        receiptIds: c.receiptIds
+      };
+    });
+    const overprice = detectOverpriceLeaks(these).map(function (c) {
+      return {
+        kind: 'overprice', shop: txt(c.shop), item: txt(c.name), unit: c.unit,
+        latestPrice: c.latestPrice, usualPrice: c.usualPrice, pct: c.pct,
+        currency: c.currency, date: c.spikeDate, receiptId: c.receiptId
+      };
+    });
+    return recurring.concat(overprice);
+  }
+
+  /** Best-effort parent lookup for a duplicate row (backend rows only carry Status). */
+  function findDuplicateParentId(row) {
+    if (row.duplicateOf) return String(row.duplicateOf);
+    if (row.relatedReceiptId) return String(row.relatedReceiptId);
+    const f = rowFields(row);
+    const date = String(f.Date || '').slice(0, 10);
+    const shop = String(f.Shop_Name || '').trim().toLowerCase();
+    const total = Number(f.Total_Amount);
+    if (!date || !shop || !isFinite(total)) return '';
+    for (const other of (state.cache || [])) {
+      if (!other || other === row || other.receiptId === row.receiptId) continue;
+      if (rowStatus(other) === 'duplicate') continue;
+      const of = rowFields(other);
+      if (String(of.Date || '').slice(0, 10) !== date) continue;
+      if (String(of.Shop_Name || '').trim().toLowerCase() !== shop) continue;
+      if (Math.abs(Number(of.Total_Amount) - total) > 0.005) continue;
+      return String(other.receiptId || '');
+    }
+    return '';
+  }
+
+  function buildAuditFlags(rows, category, masked) {
+    const needsReview = [], duplicates = [];
+    for (const row of rows) {
+      const st = rowStatus(row);
+      const f = rowFields(row);
+      const shop = masked ? maskExportText(f.Shop_Name || '') : String(f.Shop_Name || '');
+      if (st === 'needs_review') {
+        needsReview.push({
+          receiptId: row.receiptId, date: f.Date || '', shop: shop,
+          total: rowTotal(row), currency: f.Currency || ''
+        });
+      } else if (st === 'duplicate') {
+        const parent = findDuplicateParentId(row);
+        duplicates.push({
+          receiptId: row.receiptId, date: f.Date || '', shop: shop,
+          total: rowTotal(row), currency: f.Currency || '',
+          duplicateOf: masked ? maskExportText(parent) : parent
+        });
+      }
+    }
+    return { needsReview: needsReview, duplicates: duplicates, anomalies: buildAuditAnomalies(rows, category, masked) };
+  }
+
+  /** Optional on-device receipt images (thumbnails). With masking ON, images that were not redacted before upload are omitted. */
+  function collectAuditImages(rows, includeImages, masked) {
+    const out = { records: [], included: 0, omittedUnmasked: 0, notOnDevice: 0 };
+    if (!includeImages) return out;
+    for (const row of rows) {
+      const preview = row.imagePreview && /^data:image\/(jpeg|png|webp);base64,/i.test(String(row.imagePreview)) ? String(row.imagePreview) : null;
+      if (!preview) { out.notOnDevice++; continue; }
+      if (masked && !row.imageMasked) { out.omittedUnmasked++; continue; }
+      out.records.push({
+        receiptId: row.receiptId,
+        mimeType: preview.slice(5, preview.indexOf(';')),
+        maskedBeforeUpload: !!row.imageMasked,
+        dataUrl: preview
+      });
+    }
+    out.included = out.records.length;
+    return out;
+  }
+
+  function buildAuditPacket(monthOrPeriod, rows, masked, extras) {
+    extras = extras || {};
+    let period;
+    if (typeof monthOrPeriod === 'string') {
+      const rg = monthDateRange(monthOrPeriod) || { start: '', end: '' };
+      period = { mode: 'month', month: monthOrPeriod, start: rg.start, end: rg.end, label: monthLabel(monthOrPeriod), slug: monthOrPeriod };
+    } else {
+      period = monthOrPeriod || { mode: 'month', month: '', start: '', end: '', label: '', slug: '' };
+    }
+    const category = extras.category || 'all';
+    const totals = buildAuditTotals(rows, category);
+    const flags = extras.flags || buildAuditFlags(rows, category, masked);
+    const images = extras.images || { records: [], included: 0, omittedUnmasked: 0, notOnDevice: 0 };
+    const outRows = rows.map(function (r) { return exportRowFromCache(r, masked); });
+    const packet = {
       app: 'ReceiptSnap',
       version: APP_VERSION,
       kind: 'audit-packet',
-      month: monthKey,
-      generatedAt: nowIso(),
-      masked: !!masked,
-      baseCurrency: base || '',
-      note: 'Totals include only receipts in ' + (base || 'the base currency') + ' that are not marked duplicate. No currency conversion is applied. Other currencies stay in the receipts list.',
-      totals: {
-        countedReceipts: counted,
-        totalSpent: round2(total),
-        byCategory: byCategory,
-        excludedDuplicates: duplicates,
-        excludedOtherCurrencies: otherCur
+      period: {
+        mode: period.mode, start: period.start, end: period.end, label: period.label
       },
+      generatedAt: extras.generatedAt || nowIso(),
+      masked: !!masked,
+      baseCurrency: totals.baseCurrency,
+      categoryFilter: totals.categoryFilter,
+      note: 'Totals include only receipts in ' + (totals.baseCurrency || 'the base currency') + ' that are not marked duplicate. No currency conversion is applied. Other currencies stay in the receipts list. Split receipts count their total once and attribute split amounts to their categories.' + (totals.categoryFilter ? ' Category filter "' + totals.categoryFilter + '": totals count only that category\'s share (split-aware).' : ''),
+      totals: {
+        countedReceipts: totals.countedReceipts,
+        totalSpent: totals.totalSpent,
+        byCategory: totals.byCategory,
+        excludedDuplicates: totals.excludedDuplicates,
+        excludedOtherCurrencies: totals.excludedOtherCurrencies
+      },
+      flags: flags,
+      images: images.records,
+      imagesSummary: { included: images.included, omittedUnmasked: images.omittedUnmasked, notOnDevice: images.notOnDevice },
       receipts: outRows
     };
+    if (period.mode === 'month' && period.month) packet.month = period.month;
+    return packet;
+  }
+
+  /**
+   * Builds the self-contained, human-readable Audit Packet report (HTML).
+   * Everything is escaped; the embedded data block mirrors the JSON file.
+   */
+  function buildAuditReportHtml(packet, period) {
+    const e = escHtml;
+    const masked = !!packet.masked;
+    const cur = packet.baseCurrency || '';
+    const totals = packet.totals || {};
+    const flags = packet.flags || { needsReview: [], duplicates: [], anomalies: [] };
+    const css = [
+      '*{box-sizing:border-box}',
+      'body{margin:0;padding:24px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;color:#1c1730;background:#f6f4ff;font-size:13px;line-height:1.45}',
+      '.page{max-width:1040px;margin:0 auto;background:#fff;border-radius:14px;padding:28px 30px;box-shadow:0 2px 14px rgba(40,20,120,.08)}',
+      'h1{margin:0 0 4px;font-size:24px}h2{margin:26px 0 10px;font-size:17px;border-bottom:1px solid #e6e1f7;padding-bottom:5px}h3{margin:14px 0 6px;font-size:14px}',
+      '.muted{color:#5b5578}.badge{display:inline-block;padding:2px 9px;border-radius:999px;font-size:11px;font-weight:700;background:#efeaff;color:#4a2fd6;margin-right:6px}.badge.warn{background:#fff4d6;color:#8a5a00}.badge.ok{background:#e4f7ec;color:#166534}',
+      '.cover{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin:16px 0}',
+      '.stat{border:1px solid #e6e1f7;border-radius:10px;padding:12px 14px;background:#fbfaff}.stat .k{font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:#5b5578}.stat .v{font-size:20px;font-weight:700;margin-top:2px}',
+      'table{width:100%;border-collapse:collapse;margin:8px 0 4px}th,td{border:1px solid #e6e1f7;padding:6px 8px;text-align:left;vertical-align:top;font-size:12px;overflow-wrap:anywhere}th{background:#f4f1ff;font-weight:700}td.num,th.num{text-align:right;white-space:nowrap}',
+      '.toolbar{display:flex;justify-content:flex-end;gap:8px;margin-bottom:10px}button{font:inherit;padding:8px 14px;border-radius:9px;border:none;background:#5b3df5;color:#fff;font-weight:600;cursor:pointer}',
+      '.flag{padding:8px 12px;border-radius:9px;margin:6px 0;border:1px solid #e6e1f7;background:#fbfaff}',
+      '.images{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:12px}.images figure{margin:0;border:1px solid #e6e1f7;border-radius:10px;padding:8px;background:#fbfaff}.images img{max-width:100%;height:auto;border-radius:6px;display:block}.images figcaption{font-size:11px;color:#5b5578;margin-top:4px;overflow-wrap:anywhere}',
+      '.empty{color:#5b5578;font-style:italic;margin:4px 0}',
+      '@media print{body{background:#fff;padding:0}.page{box-shadow:none;border-radius:0;padding:0;max-width:none}.toolbar{display:none}tr{page-break-inside:avoid}}'
+    ].join('\n');
+
+    const html = [];
+    html.push('<!DOCTYPE html>');
+    html.push('<html lang="en"><head><meta charset="utf-8">');
+    html.push('<meta name="viewport" content="width=device-width, initial-scale=1">');
+    html.push('<title>ReceiptSnap Audit Packet — ' + e(period.label || '') + '</title>');
+    html.push('<style>' + css + '</style></head><body><div class="page">');
+    html.push('<div class="toolbar"><button id="printBtn" type="button">Print / Save as PDF</button></div>');
+    html.push('<h1>ReceiptSnap Audit Packet</h1>');
+    html.push('<p class="muted">Period: <strong>' + e(period.label || '') + '</strong> (' + e(period.start || '') + ' to ' + e(period.end || '') + ') · Generated ' + e(packet.generatedAt || '') + '</p>');
+    html.push('<p>' + (masked ? '<span class="badge ok">Privacy-masked copy</span>' : '<span class="badge warn">Unmasked copy</span>') +
+      '<span class="badge">ReceiptSnap v' + e(packet.version || '') + '</span>' +
+      (packet.categoryFilter ? '<span class="badge">Category: ' + e(packet.categoryFilter) + '</span>' : '<span class="badge">All categories</span>') + '</p>');
+
+    html.push('<h2>Summary</h2><div class="cover">');
+    html.push('<div class="stat"><div class="k">Counted receipts</div><div class="v">' + e(totals.countedReceipts) + '</div></div>');
+    html.push('<div class="stat"><div class="k">Total spent' + (cur ? ' (' + e(cur) + ')' : '') + '</div><div class="v">' + e(formatMoney(totals.totalSpent || 0, cur)) + '</div></div>');
+    html.push('<div class="stat"><div class="k">Excluded duplicates</div><div class="v">' + e(totals.excludedDuplicates) + '</div></div>');
+    html.push('<div class="stat"><div class="k">Other currencies</div><div class="v">' + e(totals.excludedOtherCurrencies) + '</div></div>');
+    html.push('</div>');
+    html.push('<p class="muted">' + e(packet.note || '') + '</p>');
+
+    html.push('<h2>Totals by category</h2>');
+    const catKeys = Object.keys(totals.byCategory || {});
+    if (!catKeys.length) html.push('<p class="empty">No counted spending in this selection.</p>');
+    else {
+      html.push('<table><thead><tr><th>Category</th><th class="num">Amount</th></tr></thead><tbody>');
+      for (const c of catKeys) html.push('<tr><td>' + e(c) + '</td><td class="num">' + e(formatMoney(totals.byCategory[c], cur)) + '</td></tr>');
+      html.push('</tbody></table>');
+    }
+
+    html.push('<h2>Flagged items</h2><h3>Needs review (' + flags.needsReview.length + ')</h3>');
+    if (!flags.needsReview.length) html.push('<p class="empty">None.</p>');
+    else {
+      html.push('<table><thead><tr><th>Receipt_ID</th><th>Date</th><th>Shop</th><th class="num">Total</th></tr></thead><tbody>');
+      for (const n of flags.needsReview) html.push('<tr><td>' + e(n.receiptId) + '</td><td>' + e(n.date) + '</td><td>' + e(n.shop) + '</td><td class="num">' + e(formatMoney(n.total, n.currency)) + '</td></tr>');
+      html.push('</tbody></table>');
+    }
+    html.push('<h3>Duplicates excluded (' + flags.duplicates.length + ')</h3>');
+    if (!flags.duplicates.length) html.push('<p class="empty">None.</p>');
+    else {
+      html.push('<table><thead><tr><th>Receipt_ID</th><th>Date</th><th>Shop</th><th class="num">Total</th><th>Duplicate of</th></tr></thead><tbody>');
+      for (const d of flags.duplicates) html.push('<tr><td>' + e(d.receiptId) + '</td><td>' + e(d.date) + '</td><td>' + e(d.shop) + '</td><td class="num">' + e(formatMoney(d.total, d.currency)) + '</td><td>' + e(d.duplicateOf || '—') + '</td></tr>');
+      html.push('</tbody></table>');
+    }
+    html.push('<h3>Anomalies detected (' + flags.anomalies.length + ')</h3>');
+    if (!flags.anomalies.length) html.push('<p class="empty">None.</p>');
+    else {
+      for (const a of flags.anomalies) {
+        if (a.kind === 'recurring') {
+          html.push('<div class="flag"><strong>Recurring charge:</strong> ' + e(a.shop) + ' — ' + e(formatMoney(a.expectedAmount, a.currency)) + ' / ' + e(a.cadence === 'weekly' ? 'week' : 'month') +
+            ' · ' + e(a.count) + ' charges · last ' + e(a.lastDate) + ' · next expected ' + e(a.nextDate) + ' · receipts: ' + e((a.receiptIds || []).join(', ')) + '</div>');
+        } else {
+          html.push('<div class="flag"><strong>Price jump:</strong> ' + e(a.item) + ' at ' + e(a.shop) + ' — now ' + e(formatMoney(a.latestPrice, a.currency)) +
+            ' vs usual ' + e(formatMoney(a.usualPrice, a.currency)) + ' (+' + e(a.pct) + '%) · ' + e(a.date) + ' · receipt ' + e(a.receiptId) + '</div>');
+        }
+      }
+    }
+
+    html.push('<h2>Receipts (' + (packet.receipts || []).length + ')</h2>');
+    if (!(packet.receipts || []).length) html.push('<p class="empty">No receipts in this selection.</p>');
+    else {
+      html.push('<table><thead><tr><th>Receipt_ID</th><th>Recorded</th><th>Updated</th><th>Date</th><th>Shop</th><th>Category / Splits</th><th>Currency</th><th class="num">Subtotal</th><th class="num">Tax</th><th class="num">Total</th><th>Payment</th><th>Warranty until</th><th>Confidence</th><th>Status</th><th>Items</th></tr></thead><tbody>');
+      for (const r of packet.receipts) {
+        const catCell = e(r.Category) + (Array.isArray(r.splits) && r.splits.length
+          ? ' — splits: ' + r.splits.map(function (sp) { return e(sp.category) + ' ' + e(formatMoney(sp.amount, r.Currency)); }).join('; ')
+          : '');
+        const itemLines = (r.items || []).map(function (it) { return e(it.name) + ' ×' + e(it.quantity) + (it.unit ? ' ' + e(it.unit) : '') + (it.unitPrice === null || it.unitPrice === undefined ? '' : ' @ ' + e(it.unitPrice)); }).join('; ');
+        const itemsCell = [e(r.Items_Summary || ''), itemLines ? '<span class="muted">' + itemLines + '</span>' : ''].filter(Boolean).join('<br>') || '—';
+        const stamp = function (v) { return String(v || '').replace('T', ' ').replace(/\.\d+Z$/, 'Z').slice(0, 20) || '—'; };
+        html.push('<tr><td>' + e(r.receiptId) + '</td><td>' + e(stamp(r.timestamp)) + '</td><td>' + e(stamp(r.updatedAt)) + '</td><td>' + e(r.Date) + '</td><td>' + e(r.Shop_Name) + '</td><td>' + catCell + '</td><td>' + e(r.Currency) + '</td>' +
+          '<td class="num">' + (r.Subtotal === null || r.Subtotal === undefined ? '—' : e(r.Subtotal)) + '</td>' +
+          '<td class="num">' + (r.Tax === null || r.Tax === undefined ? '—' : e(r.Tax)) + '</td>' +
+          '<td class="num">' + (r.Total_Amount === null || r.Total_Amount === undefined ? '—' : e(r.Total_Amount)) + '</td>' +
+          '<td>' + e(r.Payment_Method || '—') + '</td><td>' + e(r.Warranty_Until || '—') + '</td>' +
+          '<td class="num">' + (r.Confidence === null || r.Confidence === undefined ? '—' : e(r.Confidence)) + '</td>' +
+          '<td>' + e(r.Status) + '</td><td>' + itemsCell + '</td></tr>');
+      }
+      html.push('</tbody></table>');
+    }
+
+    if (packet.imagesSummary && (packet.images && packet.images.length || packet.imagesSummary.included || packet.imagesSummary.omittedUnmasked || packet.imagesSummary.notOnDevice)) {
+      html.push('<h2>Receipt images</h2>');
+      html.push('<p class="muted">Included: ' + e(packet.imagesSummary.included) + ' · Omitted because they were not masked before upload: ' + e(packet.imagesSummary.omittedUnmasked) + ' · No on-device image: ' + e(packet.imagesSummary.notOnDevice) + '</p>');
+      if (packet.images && packet.images.length) {
+        html.push('<div class="images">');
+        for (const im of packet.images) {
+          html.push('<figure><img alt="Receipt image for ' + e(im.receiptId) + '" src="' + e(im.dataUrl) + '"><figcaption>' + e(im.receiptId) + (im.maskedBeforeUpload ? ' · redacted before upload' : '') + '</figcaption></figure>');
+        }
+        html.push('</div>');
+      }
+    }
+
+    const embedded = JSON.stringify(packet).replace(/</g, '\\u003c');
+    html.push('<script type="application/json" id="audit-data">' + embedded + '<\/script>');
+    html.push('<script>(function(){var b=document.getElementById("printBtn");if(b){b.addEventListener("click",function(){try{window.print();}catch(e){}});}})();<\/script>');
+    html.push('</div></body></html>');
+    return html.join('\n');
+  }
+
+  function escHtml(value) {
+    return String(value === null || value === undefined ? '' : value)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
 
   function buildAuditCsv(rows, masked) {
@@ -4938,21 +5633,25 @@
     }, 2500);
   }
 
+  /** v1.5-compatible CSV / JSON export for the chosen month (category filter applies when set). */
   function doExport(kind) {
     const note = $('exportNote');
     const monthInput = $('exportMonth');
     const month = String((monthInput && monthInput.value) || '').trim();
     if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
-      setFormNote(note, 'Choose a month to export.', 'error');
+      setFormNote(note, 'Choose a month to export (select Month as the period).', 'error');
       return;
     }
     const masked = !!settings.maskOnExport;
-    const rows = exportRowsForMonth(month);
+    const catEl = $('exportCategory');
+    const category = catEl && catEl.value ? catEl.value : 'all';
+    const rows = exportRowsForSelection(monthDateRange(month), category);
+    const catNote = category !== 'all' ? ' in ' + category : '';
     if (!rows.length) {
-      setFormNote(note, 'No receipts cached for ' + monthLabel(month) + '. Sync receipts first, then export.', 'error');
+      setFormNote(note, 'No receipts cached for ' + monthLabel(month) + catNote + '. Sync receipts first, then export.', 'error');
       return;
     }
-    const baseName = 'receiptsnap-audit-' + month + (masked ? '-masked' : '');
+    const baseName = 'receiptsnap-audit-' + month + (category !== 'all' ? '-' + category.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') : '') + (masked ? '-masked' : '');
     try {
       let filename, blob;
       if (kind === 'csv') {
@@ -4960,59 +5659,708 @@
         blob = new Blob(['\uFEFF' + buildAuditCsv(rows, masked)], { type: 'text/csv;charset=utf-8' });
       } else {
         filename = baseName + '.json';
-        const packet = buildAuditPacket(month, rows, masked);
+        const packet = buildAuditPacket(month, rows, masked, { category: category });
         blob = new Blob([JSON.stringify(packet, null, 2)], { type: 'application/json' });
       }
       downloadBlob(filename, blob);
       const n = rows.length;
-      setFormNote(note, 'Exported ' + n + ' receipt' + (n === 1 ? '' : 's') + ' for ' + monthLabel(month) + ' as ' + kind.toUpperCase() + (masked ? ' (privacy-masked copy)' : '') + '.', 'success');
+      setFormNote(note, 'Exported ' + n + ' receipt' + (n === 1 ? '' : 's') + ' for ' + monthLabel(month) + catNote + ' as ' + kind.toUpperCase() + (masked ? ' (privacy-masked copy)' : '') + '.', 'success');
       toast('success', 'Export ready.', { duration: 2600 });
     } catch (e) {
       setFormNote(note, "Couldn't create the export on this device (storage may be full).", 'error');
     }
   }
 
-  function openWarrantyVault() {
-    const rows = state.cache.filter(function (r) {
-      return r && rowStatus(r) !== 'duplicate' && isValidIsoDate(String(rowFields(r).Warranty_Until || ''));
-    });
-    rows.sort(function (a, b) {
-      return String(rowFields(a).Warranty_Until).localeCompare(String(rowFields(b).Warranty_Until));
-    });
-    const body = [];
-    body.push(h('p', { text: 'Receipts that mention a warranty period. Reminders arrive in v2 — until then, this list is your quick reference.' }));
+  function blobByteLength(text) {
+    try { return new TextEncoder().encode(text).length; } catch (e) { return text.length; }
+  }
+
+  /**
+   * v2 Audit Packet: fully on-device. Produces a self-contained HTML report, a
+   * JSON data file and a manifest with SHA-256 checksums. No network calls.
+   */
+  async function doExportPacket() {
+    const note = $('exportNote');
+    const opts = readExportOptions();
+    if (!opts.ok) { setFormNote(note, opts.error, 'error'); return; }
+    const masked = !!settings.maskOnExport;
+    const rows = exportRowsForSelection({ start: opts.start, end: opts.end }, opts.category);
+    const catNote = opts.category !== 'all' ? ' in ' + opts.category : '';
     if (!rows.length) {
-      body.push(emptyState('shield', 'No warranties saved yet. Add a warranty end date when you review or edit a receipt.'));
-    } else {
-      const stack = h('div', { class: 'stack' });
-      const today = todayIso();
-      for (const r of rows) {
-        const f = rowFields(r);
-        const w = String(f.Warranty_Until);
-        let when;
-        if (w < today) {
-          when = 'Ended ' + formatShortDate(w, true);
-        } else {
-          const d1 = isoToLocalDate(today), d2 = isoToLocalDate(w);
-          const days = Math.round((d2.getTime() - d1.getTime()) / 86400000);
-          when = days <= 0 ? 'Covered through today' : 'Covered for ' + days + ' more day' + (days === 1 ? '' : 's');
+      setFormNote(note, 'No receipts cached for ' + opts.label + catNote + '. Sync receipts first, then export.', 'error');
+      return;
+    }
+    const btn = $('exportPacketBtn');
+    if (btn) btn.disabled = true;
+    try {
+      const generatedAt = nowIso();
+      const flags = buildAuditFlags(rows, opts.category, masked);
+      const images = collectAuditImages(rows, opts.includeImages, masked);
+      const period = { mode: opts.mode, month: opts.month, start: opts.start, end: opts.end, label: opts.label, slug: opts.slug };
+      const packet = buildAuditPacket(period, rows, masked, { category: opts.category, flags: flags, images: images, generatedAt: generatedAt });
+      const jsonText = JSON.stringify(packet, null, 2);
+      const htmlText = buildAuditReportHtml(packet, period);
+      const enc = new TextEncoder();
+      const jsonBytes = enc.encode(jsonText);
+      const htmlBytes = enc.encode(htmlText);
+      const jsonSha = await sha256Hex(jsonBytes.buffer);
+      const htmlSha = await sha256Hex(htmlBytes.buffer);
+      const baseName = 'receiptsnap-audit-' + opts.slug + '-' + exportTimestamp(new Date()) + (masked ? '-masked' : '');
+      const files = [
+        { name: baseName + '.html', mime: 'text/html;charset=utf-8', text: htmlText, bytes: htmlBytes.length, sha256: htmlSha },
+        { name: baseName + '.json', mime: 'application/json', text: jsonText, bytes: jsonBytes.length, sha256: jsonSha }
+      ];
+      const manifestName = baseName + '.manifest.json';
+      const manifest = {
+        app: 'ReceiptSnap', version: APP_VERSION, kind: 'audit-manifest',
+        generatedAt: generatedAt,
+        period: { mode: opts.mode, start: opts.start, end: opts.end, label: opts.label },
+        categoryFilter: opts.category === 'all' ? null : opts.category,
+        masked: masked,
+        baseCurrency: packet.baseCurrency,
+        images: { included: images.included, omittedUnmasked: images.omittedUnmasked, notOnDevice: images.notOnDevice },
+        files: files.map(function (f) { return { name: f.name, mime: f.mime, bytes: f.bytes, sha256: f.sha256 }; })
+      };
+      const manifestText = JSON.stringify(manifest, null, 2);
+
+      // Share sheets on mobile when the browser can share files; otherwise (and on cancel) download.
+      let shared = false;
+      try {
+        if (typeof navigator.canShare === 'function' && typeof navigator.share === 'function' && typeof File === 'function') {
+          const shareFiles = [
+            new File([files[0].text], files[0].name, { type: files[0].mime }),
+            new File([files[1].text], files[1].name, { type: files[1].mime }),
+            new File([manifestText], manifestName, { type: 'application/json' })
+          ];
+          if (navigator.canShare({ files: shareFiles })) {
+            await navigator.share({ files: shareFiles, title: 'ReceiptSnap Audit Packet' });
+            shared = true;
+          }
         }
+      } catch (shareErr) { shared = false; }
+
+      if (!shared) {
+        downloadBlob(files[0].name, new Blob([files[0].text], { type: files[0].mime }));
+        downloadBlob(files[1].name, new Blob([files[1].text], { type: files[1].mime }));
+        downloadBlob(manifestName, new Blob([manifestText], { type: 'application/json' }));
+      }
+      const imgNote = opts.includeImages
+        ? ' Images: ' + images.included + ' included' +
+          (images.omittedUnmasked ? ', ' + images.omittedUnmasked + ' omitted (not masked before upload)' : '') +
+          (images.notOnDevice ? ', ' + images.notOnDevice + ' not stored on this device' : '') + '.'
+        : '';
+      setFormNote(note, (shared ? 'Shared' : 'Generated') + ' Audit Packet for ' + opts.label + catNote + ': ' + rows.length + ' receipt' + (rows.length === 1 ? '' : 's') +
+        ', HTML + JSON + checksum manifest' + (masked ? ' (privacy-masked copy)' : '') + '.' + imgNote, 'success');
+      toast('success', shared ? 'Audit Packet shared.' : 'Audit Packet ready.', { duration: 2800 });
+    } catch (e) {
+      setFormNote(note, "Couldn't create the Audit Packet on this device (storage may be full).", 'error');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  /* ---------------------------------------------------------- Warranty Vault */
+  function warrantyProductText(entry) {
+    const f = entry.fields || {};
+    const items = normalizeItemList(f.items);
+    if (items.length) {
+      return items.map(function (it) {
+        return it.name + (it.quantity > 1 ? ' ×' + it.quantity : '');
+      }).join(', ').slice(0, 200);
+    }
+    const summary = String(f.Items_Summary || '').replace(/\s+/g, ' ').trim();
+    if (summary) return summary.slice(0, 200);
+    return canonicalCategory(f.Category) || 'Purchase';
+  }
+
+  /** Every non-duplicate receipt with a valid Warranty_Until, grouped Active / Expiring soon / Expired. */
+  function warrantyEntries() {
+    const today = todayIso();
+    const out = [];
+    for (const row of state.cache) {
+      if (!row) continue;
+      if (rowStatus(row) === 'duplicate') continue;
+      const f = rowFields(row);
+      const w = String(f.Warranty_Until || '');
+      if (!isValidIsoDate(w)) continue;
+      const days = daysBetweenIso(today, w);
+      if (!isFinite(days)) continue;
+      const group = days < 0 ? 'expired' : (days <= WARRANTY_EXPIRING_DAYS ? 'expiring' : 'active');
+      out.push({ row: row, fields: f, receiptId: row.receiptId, shop: String(f.Shop_Name || 'Receipt'), warrantyUntil: w, days: days, group: group });
+    }
+    out.sort(function (a, b) {
+      const rank = { expiring: 0, active: 1, expired: 2 };
+      if (rank[a.group] !== rank[b.group]) return rank[a.group] - rank[b.group];
+      if (a.warrantyUntil !== b.warrantyUntil) {
+        if (a.group === 'expired') return a.warrantyUntil > b.warrantyUntil ? -1 : 1;
+        return a.warrantyUntil < b.warrantyUntil ? -1 : 1;
+      }
+      return String(a.receiptId).localeCompare(String(b.receiptId));
+    });
+    return out;
+  }
+
+  function warrantyWhenText(entry) {
+    const d = entry.days;
+    if (d < 0) return 'Expired ' + Math.abs(d) + ' day' + (Math.abs(d) === 1 ? '' : 's') + ' ago';
+    if (d === 0) return 'Ends today';
+    return entry.group === 'expiring'
+      ? 'Ends in ' + d + ' day' + (d === 1 ? '' : 's')
+      : d + ' day' + (d === 1 ? '' : 's') + ' remaining';
+  }
+
+  /** In-app Home chip when a warranty ends within 30 days (inclusive). No push notifications. */
+  function renderWarrantyChip() {
+    const el = $('homeWarrantyChip');
+    if (!el) return;
+    clear(el);
+    const due = warrantyEntries().filter(function (e) { return e.group === 'expiring'; });
+    if (!due.length) { el.hidden = true; return; }
+    el.hidden = false;
+    const first = due[0];
+    const label = due.length === 1
+      ? (first.days === 0 ? 'Warranty ends today: ' + first.shop : 'Warranty ends in ' + first.days + ' day' + (first.days === 1 ? '' : 's') + ': ' + first.shop)
+      : due.length + ' warranties end within ' + WARRANTY_EXPIRING_DAYS + ' days';
+    el.appendChild(h('button', {
+      class: 'warranty-chip', type: 'button',
+      attrs: { 'aria-label': label + '. Open Warranty Vault.' },
+      on: { click: function () { openWarrantyVault(); } }
+    },
+      h('span', { class: 'warranty-chip-icon' }, icon('shield')),
+      h('span', { class: 'warranty-chip-text', text: label }),
+      h('span', { class: 'warranty-chip-go', text: 'View' })
+    ));
+  }
+
+  function icsEscape(text) {
+    return String(text === null || text === undefined ? '' : text)
+      .replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\r?\n/g, '\\n');
+  }
+  function icsDateValue(iso) { return String(iso).replace(/-/g, ''); }
+  function icsStampUtc(d) {
+    return String(d.getUTCFullYear()) + pad2(d.getUTCMonth() + 1) + pad2(d.getUTCDate()) + 'T' +
+      pad2(d.getUTCHours()) + pad2(d.getUTCMinutes()) + pad2(d.getUTCSeconds()) + 'Z';
+  }
+
+  /** RFC 5545 calendar with one all-day event on each warranty end date. */
+  function buildWarrantyIcs(entries, now) {
+    const stamp = icsStampUtc(now || new Date());
+    const lines = [
+      'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//ReceiptSnap//Warranty Vault//EN',
+      'CALSCALE:GREGORIAN', 'METHOD:PUBLISH', 'X-WR-CALNAME:ReceiptSnap Warranties'
+    ];
+    for (const e of entries) {
+      const end = e.warrantyUntil;
+      const next = addDaysIso(end, 1);
+      const product = warrantyProductText(e);
+      const summary = 'Warranty ends: ' + e.shop + (product ? ' — ' + product : '');
+      const desc = [
+        'Receipt ' + e.receiptId, e.shop, product,
+        'Purchased ' + String(e.fields.Date || ''), 'Warranty ends ' + end
+      ].join('\n');
+      lines.push('BEGIN:VEVENT');
+      lines.push('UID:' + e.receiptId + '@receiptsnap');
+      lines.push('DTSTAMP:' + stamp);
+      lines.push('DTSTART;VALUE=DATE:' + icsDateValue(end));
+      lines.push('DTEND;VALUE=DATE:' + icsDateValue(next));
+      lines.push('SUMMARY:' + icsEscape(summary));
+      lines.push('DESCRIPTION:' + icsEscape(desc));
+      lines.push('TRANSP:TRANSPARENT');
+      lines.push('END:VEVENT');
+    }
+    lines.push('END:VCALENDAR');
+    return lines.join('\r\n') + '\r\n';
+  }
+
+  function exportWarrantiesIcs() {
+    const entries = warrantyEntries();
+    if (!entries.length) { toast('info', 'No warranties to export yet. Add a warranty end date to a receipt first.'); return; }
+    try {
+      const ics = buildWarrantyIcs(entries, new Date());
+      downloadBlob('receiptsnap-warranties-' + exportTimestamp(new Date()) + '.ics', new Blob([ics], { type: 'text/calendar;charset=utf-8' }));
+      toast('success', 'Calendar file ready (' + entries.length + ' warrant' + (entries.length === 1 ? 'y' : 'ies') + ').', { duration: 3200 });
+    } catch (e) {
+      toast('error', "Couldn't create the calendar file on this device.");
+    }
+  }
+
+  function openWarrantyVault() {
+    state.warrantyUi = { query: '', group: 'all' };
+    const searchInput = h('input', {
+      id: 'warrantySearch', type: 'search', autocomplete: 'off', placeholder: 'Search shop or product',
+      attrs: { 'aria-label': 'Search warranties by shop or product' }
+    });
+    const groupsWrap = h('div', { class: 'pill-row', id: 'warrantyGroups', attrs: { role: 'group', 'aria-label': 'Filter warranties' } });
+    const listWrap = h('div', { id: 'warrantyList', class: 'stack' });
+    const icsBtn = h('button', {
+      class: 'btn btn-secondary', type: 'button', id: 'warrantyIcsBtn',
+      on: { click: exportWarrantiesIcs }
+    }, icon('clock'), 'Export .ics');
+
+    function renderList() {
+      const all = warrantyEntries();
+      const counts = { all: all.length, active: 0, expiring: 0, expired: 0 };
+      for (const e of all) counts[e.group]++;
+      const filters = [
+        { key: 'all', label: 'All' }, { key: 'active', label: 'Active' },
+        { key: 'expiring', label: 'Expiring soon' }, { key: 'expired', label: 'Expired' }
+      ];
+      clear(groupsWrap);
+      for (const flt of filters) {
+        groupsWrap.appendChild(h('button', {
+          class: 'pill', type: 'button',
+          attrs: { 'aria-pressed': state.warrantyUi.group === flt.key ? 'true' : 'false' },
+          on: { click: function () { state.warrantyUi.group = flt.key; renderList(); } }
+        }, flt.label, h('span', { class: 'pill-count', text: String(counts[flt.key]) })));
+      }
+      clear(listWrap);
+      const q = state.warrantyUi.query.trim().toLowerCase();
+      const matches = all.filter(function (e) {
+        if (state.warrantyUi.group !== 'all' && e.group !== state.warrantyUi.group) return false;
+        if (!q) return true;
+        const hay = [e.shop, warrantyProductText(e), String(e.fields.Items_Summary || ''), String(e.receiptId || ''), canonicalCategory(e.fields.Category)].join(' ').toLowerCase();
+        return hay.indexOf(q) !== -1;
+      });
+      if (!all.length) {
+        listWrap.appendChild(emptyState('shield', 'No warranties saved yet. Add a warranty end date (Warranty_Until) when you review or edit a receipt.'));
+        return;
+      }
+      if (!matches.length) {
+        listWrap.appendChild(emptyState('search', 'No warranties match your search or filter.'));
+        return;
+      }
+      for (const e of matches) {
+        const f = e.fields;
+        const product = warrantyProductText(e);
         const metaParts = [canonicalCategory(f.Category)];
         if (f.Total_Amount !== null && f.Total_Amount !== undefined && f.Total_Amount !== '' && isFinite(Number(f.Total_Amount))) {
           metaParts.push(formatMoney(f.Total_Amount, f.Currency));
         }
-        metaParts.push('Receipt ' + r.receiptId);
-        stack.appendChild(h('div', { class: 'warranty-item' },
-          h('strong', { text: String(f.Shop_Name || 'Receipt') }),
-          h('span', { text: 'Warranty until ' + formatShortDate(w, true) + ' · ' + when }),
-          h('span', { text: metaParts.join(' · ') })
+        metaParts.push('Receipt ' + e.receiptId);
+        if (f.Payment_Method) metaParts.push(String(f.Payment_Method));
+        const badgeLabel = e.group === 'expired' ? 'Expired' : e.group === 'expiring' ? 'Expiring soon' : 'Active';
+        const badgeTone = e.group === 'expired' ? 'danger' : e.group === 'expiring' ? 'warning' : 'success';
+        const openBtn = h('button', {
+          class: 'btn btn-secondary btn-small', type: 'button',
+          on: { click: function () { closeSheet(true); openReceiptEditorById(e.receiptId, null); } }
+        }, 'Open receipt');
+        listWrap.appendChild(h('div', { class: 'warranty-item warranty-' + e.group },
+          h('div', { class: 'warranty-head' },
+            h('strong', { text: e.shop }),
+            h('span', { class: 'chip chip-' + badgeTone, text: badgeLabel })
+          ),
+          h('p', { class: 'warranty-product', text: product }),
+          h('span', { class: 'warranty-line', text: 'Bought ' + formatShortDate(String(f.Date || ''), true) + ' · Warranty ends ' + formatShortDate(e.warrantyUntil, true) + ' · ' + warrantyWhenText(e) }),
+          h('span', { class: 'warranty-line', text: metaParts.join(' · ') }),
+          h('div', { class: 'warranty-actions' }, openBtn)
         ));
       }
-      body.push(stack);
     }
-    openSheet({ title: 'Warranty Vault', body: body });
+    searchInput.addEventListener('input', function () {
+      state.warrantyUi.query = searchInput.value || '';
+      renderList();
+    });
+    const body = [
+      h('p', { text: 'Receipts with a warranty end date, grouped by Active, Expiring soon (within ' + WARRANTY_EXPIRING_DAYS + ' days) and Expired. Reminders appear on Home; export an .ics file to add them to your calendar.' }),
+      h('div', { class: 'warranty-toolbar' }, searchInput, icsBtn),
+      groupsWrap,
+      listWrap
+    ];
+    openSheet({
+      title: 'Warranty Vault', body: body, initialFocus: searchInput,
+      onClose: function () { state.warrantyUi = { query: '', group: 'all' }; }
+    });
+    renderList();
   }
 
+
+  /* ------------------------------------------------------- Voice notes (v2) */
+  const VOICE_MIME_CANDIDATES = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4', 'audio/aac'];
+  const VOICE_ALLOWED_MIMES = ['audio/webm', 'audio/ogg', 'audio/mp4', 'audio/mpeg', 'audio/wav', 'audio/aac', 'audio/flac'];
+  const voiceState = {
+    active: false, stream: null, recorder: null, chunks: [], startedAt: 0,
+    timer: null, autoStop: null, cancelled: false, closed: true,
+    targetId: null, returnFocus: null, keepEditor: false, ui: null
+  };
+
+  function voiceSupported() {
+    return !!(navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function' && typeof window.MediaRecorder === 'function');
+  }
+
+  function pickVoiceMimeType() {
+    if (typeof window.MediaRecorder !== 'function' || typeof window.MediaRecorder.isTypeSupported !== 'function') return '';
+    for (const t of VOICE_MIME_CANDIDATES) {
+      try { if (window.MediaRecorder.isTypeSupported(t)) return t; } catch (e) { /* try next */ }
+    }
+    return '';
+  }
+
+  function voiceBaseMime(mime) {
+    const base = String(mime || '').split(';')[0].trim().toLowerCase();
+    if (base === 'audio/x-wav' || base === 'audio/wave' || base === 'audio/vnd.wave') return 'audio/wav';
+    if (base === 'audio/m4a' || base === 'audio/x-m4a') return 'audio/mp4';
+    if (base === 'audio/mp3') return 'audio/mpeg';
+    return base;
+  }
+
+  function setVoiceStatus(ui, text, tone) {
+    if (!ui || !ui.statusEl) return;
+    ui.statusEl.textContent = text || '';
+    ui.statusEl.className = 'voice-status' + (tone ? ' is-' + tone : '');
+  }
+
+  function stopVoiceTimers() {
+    if (voiceState.timer) { clearInterval(voiceState.timer); voiceState.timer = null; }
+    if (voiceState.autoStop) { clearTimeout(voiceState.autoStop); voiceState.autoStop = null; }
+  }
+
+  function releaseVoiceStream() {
+    if (voiceState.stream) {
+      try { for (const tr of voiceState.stream.getTracks()) tr.stop(); } catch (e) { /* ignore */ }
+    }
+    voiceState.stream = null;
+  }
+
+  function setVoiceButtons(ui, mode) {
+    if (!ui) return;
+    if (ui.recBtn) {
+      ui.recBtn.hidden = mode === 'recording' || mode === 'processing';
+      ui.recBtn.disabled = mode === 'processing' || mode === 'disabled';
+    }
+    if (ui.stopBtn) {
+      ui.stopBtn.hidden = mode !== 'recording';
+      ui.stopBtn.disabled = mode !== 'recording';
+    }
+  }
+
+  function abortVoiceSession() {
+    voiceState.closed = true;
+    voiceState.cancelled = true;
+    stopVoiceTimers();
+    const rec = voiceState.recorder;
+    voiceState.recorder = null;
+    voiceState.active = false;
+    if (rec) { try { rec.stop(); } catch (e) { /* ignore */ } }
+    releaseVoiceStream();
+    voiceState.chunks = [];
+  }
+
+  function resetVoiceSession() {
+    abortVoiceSession();
+    voiceState.ui = null;
+    voiceState.targetId = null;
+    voiceState.returnFocus = null;
+    voiceState.keepEditor = false;
+  }
+
+  function updateVoiceRecordingStatus() {
+    const ui = voiceState.ui;
+    if (!ui) return;
+    const elapsed = Math.min(VOICE_MAX_SECONDS, Math.floor((Date.now() - voiceState.startedAt) / 1000));
+    setVoiceStatus(ui, 'Recording… ' + elapsed + 's / ' + VOICE_MAX_SECONDS + 's — tap Stop when done.', 'rec');
+  }
+
+  function voiceFallbackManual() {
+    const targetId = voiceState.targetId;
+    const returnFocus = voiceState.returnFocus || null;
+    const hadEditor = !!state.editor || voiceState.keepEditor;
+    abortVoiceSession();
+    closeSheet(true);
+    resetVoiceSession();
+    if (hadEditor) {
+      if (!state.editor && targetId) { try { openReceiptEditorById(targetId, null); } catch (e) { /* ignore */ } }
+      return;
+    }
+    if (targetId) openReceiptEditorById(targetId, null);
+    else openManualEditor({ returnFocus: returnFocus });
+  }
+
+  function voiceUnavailable(message) {
+    stopVoiceTimers();
+    releaseVoiceStream();
+    voiceState.active = false;
+    const ui = voiceState.ui;
+    if (ui) {
+      setVoiceButtons(ui, 'idle');
+      setVoiceStatus(ui, message, 'error');
+      if (ui.manualBtn) {
+        ui.manualBtn.classList.add('is-suggested');
+        try { ui.manualBtn.focus(); } catch (e) { /* ignore */ }
+      }
+    }
+    try {
+      toast('warning', message, {
+        actionLabel: 'Manual entry', duration: 7000,
+        onAction: function () { voiceFallbackManual(); }
+      });
+    } catch (e) { /* ignore */ }
+  }
+
+  function voiceErrorMessage(err) {
+    const code = err && err.code;
+    const msg = err && typeof err.message === 'string' ? err.message.trim() : '';
+    if (code === 'GEMINI_QUOTA') return 'AI quota reached for now. Try again later, or enter the details manually.';
+    if (code === 'GEMINI_UNAVAILABLE') return 'The AI service is temporarily unavailable. Try again, or enter the details manually.';
+    if (code === 'UNSUPPORTED_MIME') return msg || 'This audio format is not supported. Try again or enter the details manually.';
+    if (code === 'NETWORK' || code === 'TIMEOUT') return 'Could not reach the backend. Check your connection, or enter the details manually.';
+    if (code === 'AUTH_FAIL' || code === 'CONFIG_ERROR' || code === 'BAD_ACTION') {
+      return (msg || 'Voice notes are not available right now.') + ' You can enter the details manually.';
+    }
+    return (msg || 'Could not read the voice note.') + ' Try again, or enter the details manually.';
+  }
+
+  function handleVoiceRecorderStop(recorder) {
+    if (voiceState.recorder !== recorder) return; // stale callback from an aborted session
+    stopVoiceTimers();
+    releaseVoiceStream();
+    voiceState.active = false;
+    voiceState.recorder = null;
+    const chunks = voiceState.chunks.slice();
+    voiceState.chunks = [];
+    const cancelled = voiceState.cancelled;
+    const mime = voiceBaseMime((recorder && recorder.mimeType) || '');
+    const ui = voiceState.ui;
+    if (cancelled || voiceState.closed || !ui) return;
+    const blob = new Blob(chunks, { type: mime || 'application/octet-stream' });
+    processVoiceBlob(blob, mime, ui);
+  }
+
+  async function processVoiceBlob(blob, mime, ui) {
+    if (!blob || !blob.size) {
+      setVoiceButtons(ui, 'idle');
+      setVoiceStatus(ui, 'That recording was empty. Try again, or enter the details manually.', 'error');
+      if (ui.manualBtn) { ui.manualBtn.classList.add('is-suggested'); try { ui.manualBtn.focus(); } catch (e) { /* ignore */ } }
+      return;
+    }
+    if (blob.size > VOICE_MAX_BYTES) {
+      setVoiceButtons(ui, 'idle');
+      setVoiceStatus(ui, 'That voice note is too long (' + (blob.size / (1024 * 1024)).toFixed(1) + ' MB). Keep it under ' + VOICE_MAX_SECONDS + ' seconds, or enter the details manually.', 'error');
+      if (ui.manualBtn) { ui.manualBtn.classList.add('is-suggested'); try { ui.manualBtn.focus(); } catch (e) { /* ignore */ } }
+      return;
+    }
+    const baseMime = voiceBaseMime(mime || blob.type || '');
+    if (VOICE_ALLOWED_MIMES.indexOf(baseMime) === -1) {
+      voiceUnavailable('This browser recorded an audio format the backend does not accept (' + (baseMime || 'unknown') + '). Enter the details manually instead.');
+      return;
+    }
+    setVoiceButtons(ui, 'processing');
+    setVoiceStatus(ui, 'Reading your voice note with AI…', 'info');
+    const targetId = voiceState.targetId;
+    try {
+      const buf = await blob.arrayBuffer();
+      const audioBase64 = bytesToBase64(new Uint8Array(buf));
+      const payload = { action: 'voice', token: settings.appToken, audioBase64: audioBase64, audioMimeType: baseMime };
+      if (targetId) payload.adjustTargetReceiptId = targetId;
+      const res = await apiRequest(payload);
+      const data = res && res.data;
+      if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        throw { code: 'BAD_RESPONSE', message: 'The voice note could not be read.' };
+      }
+      if (voiceState.closed) return;
+      const returnFocus = voiceState.returnFocus;
+      const keepEditor = voiceState.keepEditor;
+      abortVoiceSession();
+      closeSheet(true);
+      resetVoiceSession();
+      openVoiceResultEditor(data, res, { adjustTargetReceiptId: targetId, returnFocus: returnFocus, keepEditor: keepEditor });
+    } catch (err) {
+      if (voiceState.closed) return;
+      const msg = voiceErrorMessage(err);
+      setVoiceButtons(ui, 'idle');
+      setVoiceStatus(ui, msg, 'error');
+      if (ui.manualBtn) { ui.manualBtn.classList.add('is-suggested'); try { ui.manualBtn.focus(); } catch (e) { /* ignore */ } }
+    }
+  }
+
+  async function startVoiceRecording() {
+    const ui = voiceState.ui;
+    if (!ui || voiceState.active) return;
+    if (voiceState.closed) return;
+    if (!voiceSupported()) { voiceUnavailable("Voice recording isn't available on this browser or connection. Enter the receipt manually instead."); return; }
+    if (!isConfigured()) { voiceUnavailable('Connect your backend in Vault & Sync to use voice notes. You can enter the receipt manually instead.'); return; }
+    voiceState.cancelled = false;
+    ui.recBtn.disabled = true;
+    setVoiceStatus(ui, 'Waiting for microphone permission…', 'info');
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (err) {
+      const denied = err && (err.name === 'NotAllowedError' || err.name === 'SecurityError' || err.name === 'PermissionDeniedError');
+      voiceUnavailable(denied ? 'Microphone permission was denied. You can enter the receipt manually instead.' : 'Microphone unavailable. You can enter the receipt manually instead.');
+      return;
+    }
+    if (voiceState.closed || !voiceState.ui) {
+      try { for (const tr of stream.getTracks()) tr.stop(); } catch (e) { /* ignore */ }
+      return;
+    }
+    voiceState.stream = stream;
+    const mime = pickVoiceMimeType();
+    let recorder;
+    try {
+      recorder = mime ? new window.MediaRecorder(stream, { mimeType: mime }) : new window.MediaRecorder(stream);
+    } catch (e1) {
+      try { recorder = new window.MediaRecorder(stream); }
+      catch (e2) { releaseVoiceStream(); voiceUnavailable("Voice recording couldn't start on this device. Enter the receipt manually instead."); return; }
+    }
+    voiceState.recorder = recorder;
+    voiceState.chunks = [];
+    voiceState.startedAt = Date.now();
+    recorder.ondataavailable = function (ev) {
+      try { if (ev && ev.data && ev.data.size > 0) voiceState.chunks.push(ev.data); } catch (e) { /* ignore */ }
+    };
+    recorder.onerror = function () {
+      stopVoiceTimers();
+      releaseVoiceStream();
+      voiceState.active = false;
+      voiceState.recorder = null;
+      if (!voiceState.closed && voiceState.ui) {
+        setVoiceButtons(voiceState.ui, 'idle');
+        voiceUnavailable('Voice recording ran into a problem. Enter the receipt manually instead.');
+      }
+    };
+    recorder.onstop = function () { handleVoiceRecorderStop(recorder); };
+    try {
+      recorder.start(250);
+    } catch (e3) {
+      stopVoiceTimers();
+      releaseVoiceStream();
+      voiceState.recorder = null;
+      voiceUnavailable("Voice recording couldn't start on this device. Enter the receipt manually instead.");
+      return;
+    }
+    voiceState.active = true;
+    setVoiceButtons(ui, 'recording');
+    updateVoiceRecordingStatus();
+    voiceState.timer = setInterval(updateVoiceRecordingStatus, 250);
+    voiceState.autoStop = setTimeout(function () {
+      if (voiceState.active && voiceState.recorder) stopVoiceRecording();
+    }, VOICE_MAX_SECONDS * 1000);
+  }
+
+  function stopVoiceRecording() {
+    if (!voiceState.active || !voiceState.recorder) return;
+    stopVoiceTimers();
+    voiceState.active = false;
+    const ui = voiceState.ui;
+    if (ui) {
+      setVoiceButtons(ui, 'processing');
+      setVoiceStatus(ui, 'Finishing recording…', 'info');
+    }
+    try { voiceState.recorder.stop(); } catch (e) {
+      releaseVoiceStream();
+      voiceState.recorder = null;
+      if (ui && !voiceState.closed) { setVoiceButtons(ui, 'idle'); setVoiceStatus(ui, 'Could not stop the recording. Try again or enter the details manually.', 'error'); }
+    }
+  }
+
+  function openVoiceSheet(opts) {
+    opts = opts || {};
+    resetVoiceSession();
+    voiceState.closed = false;
+    voiceState.cancelled = false;
+    voiceState.targetId = opts.adjustTargetReceiptId ? String(opts.adjustTargetReceiptId) : null;
+    voiceState.returnFocus = opts.returnFocus || null;
+    voiceState.keepEditor = !!state.editor;
+
+    const statusEl = h('p', { class: 'voice-status', id: 'voiceStatus', attrs: { 'aria-live': 'polite' } });
+    const recBtn = h('button', {
+      class: 'btn btn-primary', type: 'button', id: 'voiceRecordBtn',
+      on: { click: function () { startVoiceRecording(); } }
+    }, icon('mic'), 'Start recording');
+    const stopBtn = h('button', {
+      class: 'btn btn-secondary', type: 'button', id: 'voiceStopBtn', hidden: true,
+      on: { click: function () { stopVoiceRecording(); } }
+    }, 'Stop & use note');
+    const manualBtn = h('button', {
+      class: 'btn btn-ghost btn-block', type: 'button', id: 'voiceManualBtn',
+      on: { click: function () { voiceFallbackManual(); } }
+    }, 'Enter manually instead');
+    const ui = { statusEl: statusEl, recBtn: recBtn, stopBtn: stopBtn, manualBtn: manualBtn };
+    voiceState.ui = ui;
+
+    const body = [
+      h('p', { text: 'Describe the receipt in a few seconds — for example: “Paid 450 taka at Rahim Store today for groceries, cash.” ReceiptSnap reads it with AI and opens the editor for you to confirm. Nothing is saved until you tap Save, and the audio is never stored in your Sheet.' })
+    ];
+    if (voiceState.targetId) {
+      body.push(h('p', { class: 'voice-target', text: 'Voice adjustment for receipt ' + voiceState.targetId + '. Say what should change — the editor opens with the adjusted fields for you to confirm.' }));
+    }
+    body.push(statusEl);
+    body.push(h('div', { class: 'sheet-actions voice-actions' }, recBtn, stopBtn));
+    body.push(manualBtn);
+    body.push(h('p', { class: 'field-help', text: 'Up to ' + VOICE_MAX_SECONDS + ' seconds. The clip is sent to your Apps Script backend for Gemini audio understanding and is not saved.' }));
+
+    let ready = true, readyMsg = 'Tap Start recording and describe the receipt.';
+    if (!isConfigured()) {
+      ready = false;
+      readyMsg = 'Connect your backend in Vault & Sync to use voice notes. You can enter the receipt manually instead.';
+    } else if (state.offline) {
+      ready = false;
+      readyMsg = "You're offline. Voice notes need a connection — enter the receipt manually, or try again when online.";
+    } else if (!voiceSupported()) {
+      ready = false;
+      readyMsg = "Voice recording isn't available on this browser or connection. Enter the receipt manually instead.";
+    }
+    setVoiceStatus(ui, readyMsg, ready ? 'info' : 'error');
+    if (!ready) {
+      setVoiceButtons(ui, 'disabled');
+      manualBtn.classList.add('is-suggested');
+    }
+
+    openSheet({
+      title: voiceState.targetId ? 'Voice adjustment' : 'Voice note',
+      body: body,
+      initialFocus: ready ? recBtn : manualBtn,
+      onClose: function () {
+        resetVoiceSession();
+      }
+    });
+  }
+
+  function openVoiceResultEditor(data, res, opts) {
+    opts = opts || {};
+    const targetId = opts.adjustTargetReceiptId || '';
+    const fc = (data && data.fieldConfidence && typeof data.fieldConfidence === 'object') ? data.fieldConfidence : null;
+    const voiceSummary = String((data && data.voiceSummary) || '').trim();
+    const rawConf = data ? data.Confidence : null;
+    const confidence = (rawConf !== null && rawConf !== undefined && rawConf !== '' && isFinite(Number(rawConf))) ? Number(rawConf) : null;
+    const note = 'Nothing is saved until you tap Save. ' + (targetId ? 'The Sheet is only updated after you confirm.' : 'Check the fields the AI heard before saving.');
+    if (targetId) {
+      const cacheRow = state.cache.find(function (r) { return r && r.receiptId === targetId; }) || null;
+      if (!cacheRow) { toast('error', "That receipt isn't on this device anymore."); return; }
+      const src = Object.assign({}, cacheRow.fields, data);
+      if ((!Array.isArray(src.splits) || !src.splits.length) && Array.isArray(cacheRow.fields.splits) && cacheRow.fields.splits.length) {
+        src.splits = cacheRow.fields.splits;
+      }
+      const fields = formValuesFromFields(src);
+      if (!fields.Date) fields.Date = isValidIsoDate(String(cacheRow.fields.Date || '')) ? cacheRow.fields.Date : todayIso();
+      if (!fields.Currency) fields.Currency = String(cacheRow.fields.Currency || settings.baseCurrency || '');
+      showEditor({
+        kind: 'cache', queueId: null, receiptId: targetId,
+        fields: fields, baseline: canonicalFromAny(cacheRow.fields), fieldConfidence: fc,
+        dupInfo: null, imageSrc: cacheRow.imagePreview || null,
+        title: 'Voice adjustment', chip: chip('Voice · check fields', 'primary', 'mic'),
+        saveLabel: 'Save changes', cancelLabel: 'Cancel',
+        showConfidence: !!fc, scrollToIssue: false,
+        voiceSummary: voiceSummary, voiceNote: note,
+        returnFocus: (state.editor && state.editor.returnFocus) || opts.returnFocus || null, dirty: false
+      });
+      return;
+    }
+    const fields = formValuesFromFields(data);
+    if (!fields.Date) fields.Date = todayIso();
+    if (!fields.Currency) fields.Currency = settings.baseCurrency || '';
+    showEditor({
+      kind: 'manual-new', queueId: null, receiptId: null,
+      fields: fields, baseline: null, fieldConfidence: fc,
+      dupInfo: null, imageSrc: null,
+      title: 'Confirm voice receipt', chip: chip('Voice · check fields', 'primary', 'mic'),
+      saveLabel: 'Save receipt', cancelLabel: 'Cancel',
+      showConfidence: !!fc, scrollToIssue: false,
+      voiceSummary: voiceSummary, voiceNote: note,
+      voiceConfidence: confidence,
+      returnFocus: opts.returnFocus || null, dirty: false
+    });
+  }
 
   /* -------------------------------------------------- configuration & prefs */
   const BACKEND_URL_RE = /^https:\/\/script\.google\.com\/(?:a\/(?:macros\/)?[A-Za-z0-9.-]+\/)?macros\/s\/[A-Za-z0-9_-]+\/exec\/?(?:\?[^\s#]*)?$/;
@@ -5273,9 +6621,12 @@
     setIcon($('snapCameraIcon'), 'camera');
     setIcon($('snapGalleryIcon'), 'image');
     setIcon($('snapManualIcon'), 'edit');
+    setIcon($('snapVoiceIcon'), 'mic');
     setIcon($('testConnectionIcon'), 'refresh');
     setIcon($('exportJsonIcon'), 'download');
     setIcon($('exportCsvIcon'), 'download');
+    setIcon($('exportPacketIcon'), 'file');
+    setIcon($('editorVoiceIcon'), 'mic');
     setIcon($('editorBackIcon'), 'chevron-left');
     setIcon($('sheetCloseIcon'), 'close');
     setIcon($('toggleTokenIcon'), 'eye');
@@ -5310,6 +6661,14 @@
     if (galBtn) galBtn.addEventListener('click', function () { triggerFilePicker('galleryInput', 'gallery'); });
     const manBtn = $('snapManualBtn');
     if (manBtn) manBtn.addEventListener('click', function () { openManualEditor(); });
+    const voiceBtn = $('snapVoiceBtn');
+    if (voiceBtn) voiceBtn.addEventListener('click', function () { openVoiceSheet({ returnFocus: voiceBtn }); });
+    const editorVoiceBtn = $('editorVoiceBtn');
+    if (editorVoiceBtn) editorVoiceBtn.addEventListener('click', function () {
+      const ed = state.editor;
+      if (!ed || !ed.receiptId) return;
+      openVoiceSheet({ adjustTargetReceiptId: ed.receiptId, returnFocus: editorVoiceBtn });
+    });
     const camInput = $('cameraInput');
     if (camInput) camInput.addEventListener('change', onFilePicked);
     const galInput = $('galleryInput');
@@ -5357,6 +6716,34 @@
     if (expJson) expJson.addEventListener('click', function () { doExport('json'); });
     const expCsv = $('exportCsvBtn');
     if (expCsv) expCsv.addEventListener('click', function () { doExport('csv'); });
+    const expPacket = $('exportPacketBtn');
+    if (expPacket) expPacket.addEventListener('click', function () { doExportPacket(); });
+    const modeEl = $('exportPeriodMode');
+    if (modeEl) modeEl.addEventListener('change', function () {
+      const monthField = $('exportMonthField');
+      if (monthField) monthField.hidden = modeEl.value === 'range';
+      const rangeFields = $('exportRangeFields');
+      if (rangeFields) rangeFields.hidden = modeEl.value !== 'range';
+      setFormNote($('exportNote'), '', '');
+    });
+    for (const id of ['exportStart', 'exportEnd', 'exportMonth']) {
+      const el = $(id);
+      if (!el) continue;
+      el.addEventListener('input', function () {
+        el.dataset.dirty = '1';
+        if (id === 'exportMonth') {
+          // Keep the custom range seeded from the month until the user edits the range itself.
+          const rg = monthDateRange(el.value);
+          const s = $('exportStart'), e = $('exportEnd');
+          if (rg && s && s.dataset.dirty !== '1') s.value = rg.start;
+          if (rg && e && e.dataset.dirty !== '1') e.value = rg.end;
+        }
+      });
+    }
+    const catSel = $('exportCategory');
+    if (catSel) catSel.addEventListener('change', function () { setFormNote($('exportNote'), '', ''); });
+    const imgToggle = $('exportImagesToggle');
+    if (imgToggle) imgToggle.addEventListener('change', function () { imgToggle.dataset.touched = '1'; });
 
     const maskUp = $('maskUploadToggle');
     if (maskUp) maskUp.addEventListener('change', function () {

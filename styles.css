@@ -956,7 +956,7 @@ button.stat:hover { background: var(--color-muted); }
 .field:last-child { margin-bottom: 0; }
 .field label, .form-label { font-size: 13px; line-height: 18px; font-weight: 600; color: var(--color-text); }
 
-input[type="text"], input[type="url"], input[type="password"], input[type="date"], input[type="month"], input[type="email"], input[type="number"], select, textarea {
+input[type="text"], input[type="url"], input[type="password"], input[type="date"], input[type="month"], input[type="search"], input[type="email"], input[type="number"], select, textarea {
   width: 100%;
   min-height: 48px;
   padding: 11px 14px;
@@ -1301,14 +1301,124 @@ body.subpage-open .toast-region { bottom: calc(var(--safe-bottom) + 92px); }
 .warranty-item {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 4px;
   padding: 12px 14px;
   border: 1px solid var(--color-border);
   border-radius: 16px;
   background: var(--color-surface);
 }
 .warranty-item strong { font-size: 15px; line-height: 20px; overflow-wrap: anywhere; }
-.warranty-item span { font-size: 12px; line-height: 17px; color: var(--color-text-secondary); }
+.warranty-item.warranty-expiring { border-color: #FCD34D; background: var(--color-warning-bg); }
+.warranty-item.warranty-expired { opacity: 0.86; }
+.warranty-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.warranty-head .chip { flex-shrink: 0; }
+.sheet-body .warranty-product { margin: 0; font-size: 13px; line-height: 18px; font-weight: 600; color: var(--color-text); overflow-wrap: anywhere; }
+.warranty-line { font-size: 12px; line-height: 17px; color: var(--color-text-secondary); overflow-wrap: anywhere; }
+.warranty-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.warranty-toolbar { display: flex; flex-direction: column; gap: 8px; }
+.warranty-toolbar .btn { align-self: flex-start; }
+.btn-small { min-height: 40px; padding: 0 14px; font-size: 13px; border-radius: 12px; }
+
+/* ---------- v2: Split lines (editor) ---------- */
+.split-lines .split-lines-list { gap: 8px; }
+.split-line {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border: 1px solid var(--color-border);
+  border-radius: 14px;
+  background: var(--color-surface);
+}
+.split-line-main { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.8fr) 40px; gap: 6px; align-items: center; }
+.split-line-main select,
+.split-line-main input[type="text"],
+.split-line input[type="text"] { min-height: 42px; padding: 8px 10px; font-size: 14px; line-height: 20px; }
+.split-line-main .item-remove { width: 40px; height: 40px; min-height: 40px; }
+.split-sum { margin: 0; font-size: 12px; line-height: 17px; font-weight: 600; color: var(--color-text-secondary); }
+.split-sum.is-ok { color: #166534; }
+.split-sum.is-bad { color: #B91C1C; }
+
+/* ---------- v2: Voice notes ---------- */
+.snap-secondary-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 16px; }
+.snap-secondary-actions .btn { padding: 0 12px; }
+.voice-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: var(--color-canvas);
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 600;
+  color: var(--color-text);
+}
+.voice-status.is-rec { background: var(--color-danger-bg); color: #991B1B; }
+.voice-status.is-rec::before {
+  content: "";
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #DC2626;
+  flex-shrink: 0;
+  animation: pulse 1.1s ease-in-out infinite;
+}
+.voice-status.is-info { color: #3B2A9E; background: var(--color-muted); }
+.voice-status.is-error { background: var(--color-danger-bg); color: #991B1B; }
+.voice-actions { margin-top: 0; }
+.sheet-body .voice-target {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--color-muted);
+  color: #3B2A9E;
+  font-weight: 600;
+}
+.btn.is-suggested { border-color: var(--color-primary); box-shadow: var(--focus-ring); }
+.editor-voice-note {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 14px;
+  padding: 12px 14px;
+  border: 1px solid #D6CDF8;
+  border-radius: 16px;
+  background: #F5F3FF;
+}
+.voice-summary { margin: 0; font-size: 13px; line-height: 18px; font-weight: 600; color: #3B2A9E; overflow-wrap: anywhere; }
+.voice-note-text { display: flex; align-items: flex-start; gap: 6px; margin: 0; font-size: 12px; line-height: 17px; color: var(--color-text-secondary); }
+.voice-note-text svg { width: 15px; height: 15px; flex-shrink: 0; margin-top: 1px; color: var(--color-primary); }
+
+/* ---------- v2: Warranty chip on Home ---------- */
+.home-warranty-chip { margin: 0 0 12px; }
+.home-warranty-chip[hidden] { display: none; }
+.warranty-chip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 48px;
+  padding: 10px 12px;
+  border: 1px solid #FCD34D;
+  border-radius: 16px;
+  background: var(--color-warning-bg);
+  color: #78350F;
+  text-align: left;
+  cursor: pointer;
+}
+.warranty-chip-icon { display: inline-flex; flex-shrink: 0; color: #B45309; }
+.warranty-chip-icon svg { width: 20px; height: 20px; }
+.warranty-chip-text { flex: 1; min-width: 0; font-size: 13px; line-height: 18px; font-weight: 600; overflow-wrap: anywhere; }
+.warranty-chip-go { flex-shrink: 0; font-size: 12px; font-weight: 700; color: #B45309; text-transform: uppercase; letter-spacing: 0.04em; }
+
+/* ---------- v2: Audit Packet controls ---------- */
+.audit-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }
+.audit-grid[hidden] { display: none; }
+.audit-images-toggle { padding: 10px 12px; border: 1px solid var(--color-border); border-radius: 14px; background: var(--color-canvas); }
+.export-block h3 + .muted { margin-top: 2px; }
 
 /* ---------- Redaction ---------- */
 .redact-stage {
